@@ -2341,55 +2341,7 @@ const NonDeveloperTest = () => {
     };
   }, [isValidState, testTerminated, testCompleted]);
 
-  // ════════════════════════════════════════════════════════════════════
-  // 4. BLOCK RIGHT-CLICK CONTEXT MENU
-  // ════════════════════════════════════════════════════════════════════
-  useEffect(() => {
-    if (!isValidState || testTerminated || testCompleted) return;
-
-    const handleContextMenu = (event) => {
-      if (!testActiveRef.current) return;
-      
-      event.preventDefault();
-      console.log('🖱️ Right-click blocked during test');
-      
-      setNavigationWarningMessage('🚫 Right-click is disabled during the test to prevent navigation.');
-      setShowNavigationWarning(true);
-      
-      return false;
-    };
-
-    window.addEventListener('contextmenu', handleContextMenu, true);
-
-    return () => {
-      window.removeEventListener('contextmenu', handleContextMenu, true);
-    };
-  }, [isValidState, testTerminated, testCompleted]);
-
-  // ════════════════════════════════════════════════════════════════════
-  // 5. DETECT TAB VISIBILITY CHANGE (switching tabs / minimizing)
-  // ════════════════════════════════════════════════════════════════════
-  useEffect(() => {
-    if (!isValidState || testTerminated || testCompleted) return;
-
-    const handleVisibilityChange = () => {
-      if (!testActiveRef.current) return;
-      
-      if (document.hidden) {
-        console.log('👁️ Tab became hidden - user switched away');
-        handleNavigationViolation(
-          'You switched away from the test tab. Leaving the test window is not allowed.'
-        );
-      }
-    };
-
-    document.addEventListener('visibilitychange', handleVisibilityChange);
-
-    return () => {
-      document.removeEventListener('visibilitychange', handleVisibilityChange);
-    };
-  }, [isValidState, testTerminated, testCompleted, handleNavigationViolation]);
-
+  
   // ════════════════════════════════════════════════════════════════════
   // 6. DETECT WINDOW BLUR (clicking outside browser window)
   // ════════════════════════════════════════════════════════════════════
@@ -3964,12 +3916,20 @@ const NonDeveloperTest = () => {
       {/* Webcam Proctoring */}
       <ProctorCamera
         testId={testId}
-        enabled={true}
         position="bottom-right"
         captureInterval={60000}
         showControls={true}
-        onCaptureImage={(captureData) => {
-          console.log('📸 Captured image:', captureData.captureNumber);
+        warningsBeforeTermination={MAX_NAVIGATION_VIOLATIONS}
+        onViolation={(violation) => {
+          console.log('📸 Proctor violation:', violation.title);
+        }}
+        onTestTerminate={({ reason }) => {
+          testActiveRef.current = false;
+          setTerminationReason(reason);
+          setTestTerminated(true);
+          if (testId) {
+            sessionStorage.setItem(`test_terminated_${testId}`, 'true');
+          }
         }}
       />
     </Container>
