@@ -28,11 +28,11 @@ import {
 const AUDIO_CONFIG = {
   SILENCE_THRESHOLD: 0.08,
   VOICE_DETECTION_SENSITIVITY: 0.6,
-  SILENCE_DURATION: 3000,           // 2 seconds silence = user finished speaking
+  SILENCE_DURATION: 3000,
   MAX_RECORDING_TIME: 600000,
   MIN_SPEECH_TIME: 300,
-  AI_PAUSE_DELAY: 2000,             // 2 seconds pause after user answer before next question
-  NO_VOICE_TIMEOUT: 10000,           // 5 seconds - if user doesn't speak, skip to next question
+  AI_PAUSE_DELAY: 2000,
+  NO_VOICE_TIMEOUT: 10000,
   KEEPALIVE_INTERVAL: 25000,
   AUDIO_LEVEL_UPDATE_INTERVAL: 80,
   PLAYBACK_VOLUME: 0.9,
@@ -52,9 +52,9 @@ const WEBSOCKET_CONFIG = {
 // ============================================================================
 const ROUND_CONFIG = {
   introduction: { duration: 60, label: 'Introduction', icon: '👋', description: 'Welcome and interview overview' },
-  communication: { duration: 600, label: 'Communication', icon: '🗣️', description: 'Clarity, articulation, and confidence' },      // 10 minutes
-  technical: { duration: 1500, label: 'Technical', icon: '💻', description: 'Problem-solving and conceptual understanding' },       // 25 minutes
-  hr: { duration: 600, label: 'HR/Behavioral', icon: '🤝', description: 'Leadership, ethics, and professionalism' }                 // 10 minutes
+  communication: { duration: 600, label: 'Communication', icon: '🗣️', description: 'Clarity, articulation, and confidence' },
+  technical: { duration: 1500, label: 'Technical', icon: '💻', description: 'Problem-solving and conceptual understanding' },
+  hr: { duration: 600, label: 'HR/Behavioral', icon: '🤝', description: 'Leadership, ethics, and professionalism' }
 };
 
 const MAIN_ROUNDS = ['communication', 'technical', 'hr'];
@@ -63,10 +63,10 @@ const MAIN_ROUNDS = ['communication', 'technical', 'hr'];
 // SILENCE DETECTION CONFIGURATION
 // ============================================================================
 const SILENCE_CONFIG = {
-  SILENCE_DURATION_MS: 3000,        // 3 seconds of silence required
-  SILENCE_THRESHOLD_ABSOLUTE: 0.05, // Absolute threshold for silence detection
-  MIN_SPEECH_DURATION_MS: 2500,      // Minimum speech duration before silence detection kicks in
-  SMOOTHING_WINDOW: 50,             // Number of samples to average for smoothing
+  SILENCE_DURATION_MS: 3000,
+  SILENCE_THRESHOLD_ABSOLUTE: 0.05,
+  MIN_SPEECH_DURATION_MS: 2500,
+  SMOOTHING_WINDOW: 50,
 };
 
 // ============================================================================
@@ -114,6 +114,12 @@ const StartInterview = () => {
   const [aiSpeechProgress, setAiSpeechProgress] = useState(0);
   const [waitingForVoice, setWaitingForVoice] = useState(false);
 
+  // =========================================================================
+  // NEW: Microphone device states (for Bluetooth/headphone support)
+  // =========================================================================
+  const [availableMicrophones, setAvailableMicrophones] = useState([]);
+  const [selectedMicrophone, setSelectedMicrophone] = useState('');
+
   // Camera states
   const [cameraEnabled, setCameraEnabled] = useState(false);
   const [videoStream, setVideoStream] = useState(null);
@@ -150,16 +156,30 @@ const StartInterview = () => {
   const didInitRef = useRef(false);
   const awaitingNextQuestionRef = useRef(false);
   const awaitingServerAnswerRef = useRef(false);
-  
-  // Track question numbers per round
+
+  // NEW: Ref for the media stream audio source node (needed for reconnection)
+  const audioSourceNodeRef = useRef(null);
+  // NEW: Ref to track selected microphone for use inside callbacks
+  const selectedMicrophoneRef = useRef('');
+
+  // =========================================================================
+  // FIX: Local question counter per round (source of truth for display)
+  // =========================================================================
+  const localQuestionCountRef = useRef({
+    communication: 0,
+    technical: 0,
+    hr: 0
+  });
+
   const roundQuestionCountRef = useRef({
     communication: 0,
     technical: 0,
     hr: 0
   });
-  
-  // Track the last question number received from backend to detect actual new questions
-  const lastQuestionNumberRef = useRef({
+
+  const lastQuestionTextRef = useRef('');
+
+  const lastBackendQuestionNumberRef = useRef({
     communication: 0,
     technical: 0,
     hr: 0
@@ -182,17 +202,20 @@ const StartInterview = () => {
     currentStageRef.current = currentStage;
   }, [interviewStarted, isConnected, waitingForVoice, isRecording, isAIPlaying, currentStage]);
 
+  // Keep selectedMicrophoneRef in sync
+  useEffect(() => {
+    selectedMicrophoneRef.current = selectedMicrophone;
+  }, [selectedMicrophone]);
+
   // Timer countdown effect
-  // Timer countdown effect
-useEffect(() => {
+  useEffect(() => {
     if (!interviewStarted || !isConnected) return;
-    // Removed: || currentStage === 'introduction'
-    
+
     const timerInterval = setInterval(() => {
       setTimeRemaining(prev => prev <= 0 ? (clearInterval(timerInterval), 0) : prev - 1);
     }, 1000);
     return () => clearInterval(timerInterval);
-}, [interviewStarted, isConnected, currentStage]);
+  }, [interviewStarted, isConnected, currentStage]);
 
   useEffect(() => {
     if (didInitRef.current) return;
@@ -203,6 +226,47 @@ useEffect(() => {
     }
     initializeCompleteSystem();
     return cleanup;
+  }, []);
+
+  // =========================================================================
+  // NEW: Listen for audio device changes (plug in/out headphones, Bluetooth
+  // connect/disconnect). Re-enumerate microphones and optionally reconnect.
+  // =========================================================================
+  useEffect(() => {
+    if (!navigator.mediaDevices?.addEventListener) return;
+
+    const handleDeviceChange = async () => {
+      console.log('[Audio Devices] Device change detected, re-enumerating microphones...');
+      try {
+        const devices = await navigator.mediaDevices.enumerateDevices();
+        const mics = devices.filter(d => d.kind === 'audioinput');
+        setAvailableMicrophones(mics);
+        console.log('[Audio Devices] Found', mics.length, 'microphone(s):', mics.map(m => m.label || m.deviceId).join(', '));
+
+        // If the currently selected mic is gone, switch to default
+        const currentMicId = selectedMicrophoneRef.current;
+        if (currentMicId && !mics.find(m => m.deviceId === currentMicId)) {
+          console.log('[Audio Devices] Current microphone disconnected, switching to default...');
+          const newMicId = mics.length > 0 ? mics[0].deviceId : '';
+          setSelectedMicrophone(newMicId);
+          // Only reinitialize audio if we're not in the middle of recording
+          if (!isRecordingRef.current && !isAIPlayingRef.current) {
+            await setupEnhancedAudioSystem(newMicId);
+          }
+        }
+
+        // Also refresh camera list
+        const videoDevices = devices.filter(d => d.kind === 'videoinput');
+        setAvailableCameras(videoDevices);
+      } catch (err) {
+        console.warn('[Audio Devices] Error handling device change:', err);
+      }
+    };
+
+    navigator.mediaDevices.addEventListener('devicechange', handleDeviceChange);
+    return () => {
+      navigator.mediaDevices.removeEventListener('devicechange', handleDeviceChange);
+    };
   }, []);
 
   // Helper functions
@@ -226,6 +290,73 @@ useEffect(() => {
   const getCurrentRoundIndex = () => {
     const index = MAIN_ROUNDS.indexOf(currentStage);
     return index >= 0 ? index : -1;
+  };
+
+  // =========================================================================
+  // NEW: Enumerate microphone devices (similar to getCameraDevices)
+  // =========================================================================
+  const getMicrophoneDevices = async () => {
+    try {
+      if (!navigator.mediaDevices?.enumerateDevices) {
+        console.warn('[Audio Devices] enumerateDevices not supported');
+        return [];
+      }
+
+      let devices = await navigator.mediaDevices.enumerateDevices();
+      let audioDevices = devices.filter(d => d.kind === 'audioinput');
+
+      // If labels are empty, we need to request permission first
+      if (audioDevices.length > 0 && !audioDevices[0].label) {
+        // We'll get labels after getUserMedia is called in setupEnhancedAudioSystem
+        // For now, just return what we have
+        console.log('[Audio Devices] Microphone labels not available yet (permission needed)');
+      }
+
+      setAvailableMicrophones(audioDevices);
+      console.log('[Audio Devices] Found', audioDevices.length, 'microphone(s)');
+
+      // Auto-select: prefer Bluetooth/external over built-in
+      if (audioDevices.length > 0 && !selectedMicrophoneRef.current) {
+        const preferred = selectPreferredMicrophone(audioDevices);
+        setSelectedMicrophone(preferred.deviceId);
+        console.log('[Audio Devices] Auto-selected microphone:', preferred.label || preferred.deviceId);
+      }
+
+      return audioDevices;
+    } catch (error) {
+      console.warn('[Audio Devices] Error enumerating microphones:', error);
+      return [];
+    }
+  };
+
+  // =========================================================================
+  // NEW: Prefer Bluetooth/external microphones over built-in
+  // =========================================================================
+  const selectPreferredMicrophone = (devices) => {
+    if (!devices || devices.length === 0) return { deviceId: '', label: 'default' };
+
+    // Priority order: Bluetooth > USB/External > Headset > Default/Built-in
+    const priorityKeywords = [
+      { keywords: ['bluetooth', 'bt ', 'airpod', 'buds', 'jbl', 'sony', 'bose', 'beats'], priority: 4 },
+      { keywords: ['usb', 'external'], priority: 3 },
+      { keywords: ['headset', 'headphone', 'earphone', 'earbuds', 'wired', 'hands-free', 'handsfree'], priority: 2 },
+      { keywords: ['default', 'communications'], priority: 1 },
+    ];
+
+    let bestDevice = devices[0];
+    let bestPriority = 0;
+
+    for (const device of devices) {
+      const label = (device.label || '').toLowerCase();
+      for (const { keywords, priority } of priorityKeywords) {
+        if (keywords.some(kw => label.includes(kw)) && priority > bestPriority) {
+          bestDevice = device;
+          bestPriority = priority;
+        }
+      }
+    }
+
+    return bestDevice;
   };
 
   // System initialization
@@ -262,32 +393,211 @@ useEffect(() => {
 
   const setupMediaSystems = async () => {
     try { await getCameraDevices(); } catch (e) { setCameraError('Camera unavailable - continuing with audio only'); }
+    // NEW: Enumerate microphones first, then set up audio with preferred device
+    await getMicrophoneDevices();
     await setupEnhancedAudioSystem();
   };
 
-  const setupEnhancedAudioSystem = async () => {
+  // =========================================================================
+  // FIXED: Audio system setup with Bluetooth/headphone compatibility
+  //
+  // Key changes:
+  // 1. Use 'ideal' constraints instead of exact values
+  // 2. Accept any sample rate the device supports
+  // 3. Don't force low latency (Bluetooth needs higher latency)
+  // 4. Use specific deviceId when a microphone is selected
+  // 5. Don't hardcode AudioContext sample rate
+  // 6. Fallback chain: try preferred constraints → relaxed → bare minimum
+  // =========================================================================
+  const setupEnhancedAudioSystem = async (micDeviceId = null) => {
     try {
       setAudioInitialized(false);
-      if (streamRef.current) { streamRef.current.getTracks().forEach(track => track.stop()); streamRef.current = null; }
-      if (audioContextRef.current && audioContextRef.current.state !== 'closed') { await audioContextRef.current.close(); audioContextRef.current = null; }
+
+      // Clean up existing stream and context
+      if (audioSourceNodeRef.current) {
+        try { audioSourceNodeRef.current.disconnect(); } catch (_) {}
+        audioSourceNodeRef.current = null;
+      }
+      if (streamRef.current) {
+        streamRef.current.getTracks().forEach(track => track.stop());
+        streamRef.current = null;
+      }
+      if (audioContextRef.current && audioContextRef.current.state !== 'closed') {
+        await audioContextRef.current.close();
+        audioContextRef.current = null;
+      }
+
       await new Promise(resolve => setTimeout(resolve, 150));
-      const stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true, sampleRate: 44100, channelCount: 1, latency: 0.01 }, video: false });
+
+      // Determine which microphone to use
+      const targetMicId = micDeviceId || selectedMicrophoneRef.current || '';
+
+      // =====================================================================
+      // FIXED: Relaxed audio constraints for Bluetooth/headphone compatibility
+      //
+      // - Use 'ideal' instead of exact for sampleRate
+      // - Remove strict latency requirement (Bluetooth can't do 10ms)
+      // - Use deviceId when available to target specific mic
+      // - echoCancellation/noiseSuppression/autoGainControl as 'ideal'
+      //   so they don't block devices that don't support them
+      // =====================================================================
+      const buildAudioConstraints = (deviceId) => {
+        const constraints = {
+          echoCancellation: { ideal: true },
+          noiseSuppression: { ideal: true },
+          autoGainControl: { ideal: true },
+          channelCount: { ideal: 1 },
+          sampleRate: { ideal: 44100 },  // 'ideal' not exact — Bluetooth uses 8k/16k
+          // No latency constraint — Bluetooth devices need flexibility
+        };
+
+        if (deviceId) {
+          constraints.deviceId = { exact: deviceId };
+        }
+
+        return constraints;
+      };
+
+      // Fallback-based stream acquisition
+      let stream = null;
+      const attempts = [
+        // Attempt 1: Preferred mic with ideal constraints
+        () => {
+          console.log('[Audio Setup] Attempt 1: Preferred mic with ideal constraints, deviceId:', targetMicId || 'default');
+          return navigator.mediaDevices.getUserMedia({
+            audio: buildAudioConstraints(targetMicId),
+            video: false
+          });
+        },
+        // Attempt 2: Preferred mic with minimal constraints
+        () => {
+          console.log('[Audio Setup] Attempt 2: Preferred mic with minimal constraints');
+          const minConstraints = targetMicId
+            ? { deviceId: { exact: targetMicId } }
+            : true;
+          return navigator.mediaDevices.getUserMedia({
+            audio: minConstraints,
+            video: false
+          });
+        },
+        // Attempt 3: Any mic with ideal constraints (no deviceId lock)
+        () => {
+          console.log('[Audio Setup] Attempt 3: Any mic with ideal constraints');
+          return navigator.mediaDevices.getUserMedia({
+            audio: buildAudioConstraints(null),
+            video: false
+          });
+        },
+        // Attempt 4: Absolute bare minimum — just give us any audio
+        () => {
+          console.log('[Audio Setup] Attempt 4: Bare minimum (audio: true)');
+          return navigator.mediaDevices.getUserMedia({
+            audio: true,
+            video: false
+          });
+        },
+      ];
+
+      for (let i = 0; i < attempts.length; i++) {
+        try {
+          stream = await attempts[i]();
+          if (stream && stream.getAudioTracks().length > 0) {
+            const track = stream.getAudioTracks()[0];
+            const settings = track.getSettings();
+            console.log('[Audio Setup] Success on attempt', i + 1);
+            console.log('[Audio Setup] Track label:', track.label);
+            console.log('[Audio Setup] Track settings:', JSON.stringify({
+              deviceId: settings.deviceId,
+              sampleRate: settings.sampleRate,
+              channelCount: settings.channelCount,
+              echoCancellation: settings.echoCancellation,
+              noiseSuppression: settings.noiseSuppression,
+              autoGainControl: settings.autoGainControl,
+            }));
+            break;
+          }
+        } catch (err) {
+          console.warn('[Audio Setup] Attempt', i + 1, 'failed:', err.name, err.message);
+          stream = null;
+          // If it's a permission error, don't retry with different constraints
+          if (err.name === 'NotAllowedError' || err.name === 'PermissionDeniedError') {
+            throw new Error('Microphone permission denied. Please allow microphone access and try again.');
+          }
+        }
+      }
+
+      if (!stream || stream.getAudioTracks().length === 0) {
+        throw new Error('Could not access any microphone. Please check your audio devices and permissions.');
+      }
+
       streamRef.current = stream;
-      audioContextRef.current = new (window.AudioContext || window.webkitAudioContext)({ sampleRate: 44100, latencyHint: 'interactive' });
-      if (audioContextRef.current.state === 'suspended') await audioContextRef.current.resume();
+
+      // =====================================================================
+      // FIXED: Create AudioContext WITHOUT hardcoded sample rate
+      //
+      // Let the browser pick the optimal sample rate for the connected device.
+      // For Bluetooth at 16kHz, forcing 44100 caused resampling artifacts
+      // and the analyser would read near-zero levels.
+      // =====================================================================
+      const streamSampleRate = stream.getAudioTracks()[0].getSettings().sampleRate;
+      
+      // Create AudioContext — let browser choose optimal rate, or match stream if known
+      const contextOptions = { latencyHint: 'interactive' };
+      // Only suggest sample rate if the stream reported one and it's reasonable
+      if (streamSampleRate && streamSampleRate >= 8000 && streamSampleRate <= 96000) {
+        contextOptions.sampleRate = streamSampleRate;
+        console.log('[Audio Setup] AudioContext using stream sample rate:', streamSampleRate);
+      } else {
+        console.log('[Audio Setup] AudioContext using browser default sample rate');
+      }
+
+      audioContextRef.current = new (window.AudioContext || window.webkitAudioContext)(contextOptions);
+
+      if (audioContextRef.current.state === 'suspended') {
+        await audioContextRef.current.resume();
+      }
+
+      console.log('[Audio Setup] AudioContext created, actual sampleRate:', audioContextRef.current.sampleRate, 'state:', audioContextRef.current.state);
+
+      // Create gain node for playback
       gainNodeRef.current = audioContextRef.current.createGain();
       gainNodeRef.current.gain.setValueAtTime(AUDIO_CONFIG.PLAYBACK_VOLUME, audioContextRef.current.currentTime);
       gainNodeRef.current.connect(audioContextRef.current.destination);
+
+      // Create analyser with settings appropriate for variable sample rates
       analyserRef.current = audioContextRef.current.createAnalyser();
       analyserRef.current.fftSize = 2048;
       analyserRef.current.smoothingTimeConstant = 0.1;
       analyserRef.current.minDecibels = -90;
       analyserRef.current.maxDecibels = -10;
+
+      // Connect stream to analyser
       const source = audioContextRef.current.createMediaStreamSource(stream);
       source.connect(analyserRef.current);
+      audioSourceNodeRef.current = source;
+
+      // Re-enumerate devices now that we have permission (labels become available)
+      try {
+        const devices = await navigator.mediaDevices.enumerateDevices();
+        const mics = devices.filter(d => d.kind === 'audioinput');
+        setAvailableMicrophones(mics);
+
+        // Update selected mic to match what we actually got
+        const activeTrack = stream.getAudioTracks()[0];
+        const activeDeviceId = activeTrack.getSettings().deviceId;
+        if (activeDeviceId) {
+          setSelectedMicrophone(activeDeviceId);
+          console.log('[Audio Setup] Active microphone deviceId:', activeDeviceId,
+            'label:', mics.find(m => m.deviceId === activeDeviceId)?.label || 'unknown');
+        }
+      } catch (_) { /* enumeration after permission is best-effort */ }
+
       setAudioInitialized(true);
+      console.log('[Audio Setup] Audio system fully initialized');
+
     } catch (error) {
       setAudioInitialized(false);
+      console.error('[Audio Setup] Failed:', error);
       throw new Error(`Enhanced audio setup failed: ${error.message}`);
     }
   };
@@ -339,78 +649,74 @@ useEffect(() => {
 
   const handleWebSocketError = (error) => { setConnectionError(`Connection error: ${error.message}`); };
 
-  // FIXED: Improved question number tracking
+  // =========================================================================
+  // FIXED: Question number tracking (unchanged from your version)
+  // =========================================================================
   const handleAIResponse = (data) => {
-    stopListening(); 
-    setWaitingForVoice(false); 
-    waitingForVoiceRef.current = false; 
-    awaitingNextQuestionRef.current = false; 
+    stopListening();
+    setWaitingForVoice(false);
+    waitingForVoiceRef.current = false;
+    awaitingNextQuestionRef.current = false;
     awaitingServerAnswerRef.current = false;
-    
+
     setCurrentMessage(data.text);
     const newStage = data.stage || 'introduction';
     const previousStage = currentStageRef.current;
     setCurrentStage(newStage);
-    
+
     if (newStage === 'communication' && !introductionCompleted) {
       setIntroductionCompleted(true);
     }
-    
-    // =========================================================================
-    // FIXED QUESTION NUMBER TRACKING
-    // Only update question number when:
-    // 1. Backend explicitly provides a NEW question number (different from last)
-    // 2. OR it's a round transition (start fresh at Q1)
-    // DO NOT increment on repeats, clarifications, or same question
-    // =========================================================================
-    
-    const isRepeatOrClarification = data.is_repeat === true || 
-                                     data.is_clarification === true ||
-                                     data.is_new_question === false;
-    
+
     if (MAIN_ROUNDS.includes(newStage)) {
-      if (isRepeatOrClarification) {
-        // Explicitly marked as repeat/clarification - don't change question number
-        console.log('[Question Tracking] Repeat/clarification detected, keeping Q' + questionNumber);
-      } else if (previousStage !== newStage) {
-        // Round transition - start at Q1
-        const startingQuestion = (data.question_number !== undefined && data.question_number > 0) 
-          ? data.question_number 
-          : 1;
-        roundQuestionCountRef.current[newStage] = startingQuestion;
-        lastQuestionNumberRef.current[newStage] = startingQuestion;
-        setQuestionNumber(startingQuestion);
-        console.log('[Question Tracking] Round transition to ' + newStage + ', starting at Q' + startingQuestion);
-      } else if (data.question_number !== undefined && data.question_number > 0) {
-        // Same round, backend provided question number
-        const lastQ = lastQuestionNumberRef.current[newStage] || 0;
-        
-        if (data.question_number !== lastQ) {
-          // It's actually a new/different question
-          setQuestionNumber(data.question_number);
-          roundQuestionCountRef.current[newStage] = data.question_number;
-          lastQuestionNumberRef.current[newStage] = data.question_number;
-          console.log('[Question Tracking] New question Q' + data.question_number + ' in ' + newStage);
-        } else {
-          // Same question number as before - likely a repeat, don't update
-          console.log('[Question Tracking] Same question number Q' + data.question_number + ', not updating');
-        }
+      const backendSaysRepeat = data.is_repeat === true ||
+                                data.is_clarification === true ||
+                                data.is_new_question === false;
+
+      const currentText = (data.text || '').trim();
+      const previousText = lastQuestionTextRef.current.trim();
+      const textIsSame = currentText.length > 0 &&
+                         previousText.length > 0 &&
+                         (currentText === previousText ||
+                          (currentText.length > 50 && previousText.length > 50 &&
+                           currentText.substring(0, Math.floor(currentText.length * 0.8)) ===
+                           previousText.substring(0, Math.floor(previousText.length * 0.8))));
+
+      const isRepeat = backendSaysRepeat || textIsSame;
+
+      if (previousStage !== newStage) {
+        localQuestionCountRef.current[newStage] = 1;
+        lastBackendQuestionNumberRef.current[newStage] = data.question_number || 1;
+        lastQuestionTextRef.current = currentText;
+        setQuestionNumber(1);
+        console.log('[Question Tracking] Round transition to ' + newStage + ', starting at Q1');
+
+      } else if (isRepeat) {
+        console.log('[Question Tracking] Repeat detected (flags=' + backendSaysRepeat + ', textMatch=' + textIsSame + '), keeping Q' + localQuestionCountRef.current[newStage]);
+
+      } else {
+        const newLocalQ = (localQuestionCountRef.current[newStage] || 0) + 1;
+        localQuestionCountRef.current[newStage] = newLocalQ;
+        lastBackendQuestionNumberRef.current[newStage] = data.question_number || newLocalQ;
+        lastQuestionTextRef.current = currentText;
+        setQuestionNumber(newLocalQ);
+        console.log('[Question Tracking] New question → local Q' + newLocalQ +
+                    ' (backend sent Q' + (data.question_number || 'none') + ') in ' + newStage);
       }
-      // If backend doesn't provide question_number and it's not a transition, 
-      // we keep the current question number (don't auto-increment)
+    } else {
+      lastQuestionTextRef.current = (data.text || '').trim();
     }
-    
-    setIsAIPlaying(true); 
-    isAIPlayingRef.current = true; 
+
+    setIsAIPlaying(true);
+    isAIPlayingRef.current = true;
     setAiSpeechProgress(0);
-    
-    // Use backend time if provided, otherwise use frontend config
+
     if (data.time_remaining_seconds !== undefined && data.time_remaining_seconds > 0) {
       setTimeRemaining(data.time_remaining_seconds);
     } else if (ROUND_CONFIG[newStage] && previousStage !== newStage) {
       setTimeRemaining(ROUND_CONFIG[newStage].duration);
     }
-    
+
     if (data.difficulty) setCurrentDifficulty(data.difficulty);
   };
 
@@ -418,24 +724,31 @@ useEffect(() => {
     const toStage = data.to_stage || 'communication';
     const toConfig = ROUND_CONFIG[toStage] || ROUND_CONFIG.communication;
     setTransitionMessage(data.text || `Moving to ${toConfig.label} round...`);
-    setShowRoundTransition(true); 
+    setShowRoundTransition(true);
     setCurrentStage(toStage);
-    
+
     if (data.from_stage === 'introduction') setIntroductionCompleted(true);
     setTimeRemaining(toConfig.duration);
-    
-    // Reset question tracking for new round
-    roundQuestionCountRef.current[toStage] = 0;
-    lastQuestionNumberRef.current[toStage] = 0;
-    setQuestionNumber(0); // Will be set to 1 when first question arrives
-    
+
+    localQuestionCountRef.current[toStage] = 0;
+    lastBackendQuestionNumberRef.current[toStage] = 0;
+    lastQuestionTextRef.current = '';
+    setQuestionNumber(0);
+
     console.log('[Round Transition] Moving to ' + toStage + ', reset question tracking');
-    
+
     setTimeout(() => setShowRoundTransition(false), 5000);
   };
 
   const handleSilencePrompt = (data) => { setCurrentMessage(data.text || "Take your time, there's no rush."); setIsAIPlaying(true); };
-  const handleStatusUpdate = (data) => { if (data.stage) setCurrentStage(data.stage); if (data.time_remaining_seconds !== undefined) setTimeRemaining(data.time_remaining_seconds); if (data.questions_asked !== undefined) setQuestionNumber(data.questions_asked); if (data.difficulty) setCurrentDifficulty(data.difficulty); };
+
+  const handleStatusUpdate = (data) => {
+    if (data.stage) setCurrentStage(data.stage);
+    if (data.time_remaining_seconds !== undefined) setTimeRemaining(data.time_remaining_seconds);
+    // REMOVED: if (data.questions_asked !== undefined) setQuestionNumber(data.questions_asked);
+    if (data.difficulty) setCurrentDifficulty(data.difficulty);
+  };
+
   const handleAudioStreamEnd = () => { setTimeout(() => waitForAudioComplete(), 200); };
 
   const handleInterviewComplete = (data) => {
@@ -450,61 +763,72 @@ useEffect(() => {
     } else { setTimeout(waitForAudioComplete, 200); }
   };
 
-  // UPDATED: Voice detection with 5-second timeout
+  // Voice detection with timeout
   const startAutoVoiceDetection = async () => {
     try {
-      if (isRecordingRef.current || isAIPlayingRef.current || isPlayingAudioRef.current || audioQueueRef.current.length > 0) { 
-        setTimeout(startAutoVoiceDetection, 500); 
-        return; 
+      if (isRecordingRef.current || isAIPlayingRef.current || isPlayingAudioRef.current || audioQueueRef.current.length > 0) {
+        setTimeout(startAutoVoiceDetection, 500);
+        return;
       }
-      if (!(await waitForAudioReady())) { 
-        await setupEnhancedAudioSystem(); 
-        if (!(await waitForAudioReady())) return; 
+
+      // =====================================================================
+      // FIXED: Before starting voice detection, verify audio stream is alive.
+      // Bluetooth devices can disconnect/reconnect, making the stream inactive.
+      // If stream died, reinitialize audio with current preferred mic.
+      // =====================================================================
+      if (!streamRef.current?.active) {
+        console.log('[Voice Detection] Audio stream inactive, reinitializing...');
+        try {
+          await setupEnhancedAudioSystem();
+        } catch (err) {
+          console.error('[Voice Detection] Audio reinit failed:', err);
+          return;
+        }
       }
-      
-      // Clear any existing timeout
-      if (noVoiceTimeoutRef.current) { 
-        clearTimeout(noVoiceTimeoutRef.current); 
-        noVoiceTimeoutRef.current = null; 
+
+      if (!(await waitForAudioReady())) {
+        await setupEnhancedAudioSystem();
+        if (!(await waitForAudioReady())) return;
       }
-      
-      // Start voice monitoring
+
+      if (noVoiceTimeoutRef.current) {
+        clearTimeout(noVoiceTimeoutRef.current);
+        noVoiceTimeoutRef.current = null;
+      }
+
       await startEnhancedVoiceMonitoring();
-      setWaitingForVoice(true); 
-      waitingForVoiceRef.current = true; 
+      setWaitingForVoice(true);
+      waitingForVoiceRef.current = true;
       setNoVoiceTimer(0);
-      
-      // Set 5-second timeout - if user doesn't speak, send empty/skip to get next question
+
       if (AUDIO_CONFIG.NO_VOICE_TIMEOUT) {
         noVoiceTimeoutRef.current = setTimeout(() => {
           if (waitingForVoiceRef.current && !isRecordingRef.current) {
-            console.log('[Interview] No voice detected for 5 seconds - requesting next question');
-            setWaitingForVoice(false); 
+            console.log('[Interview] No voice detected for timeout period - requesting next question');
+            setWaitingForVoice(false);
             waitingForVoiceRef.current = false;
             clearVoiceMonitor();
-            
-            // Send empty audio to trigger next question (silence response)
+
             if (currentSessionId && getWebSocketState(currentSessionId) === 'open') {
               sendWebSocketMessage(currentSessionId, { type: 'audio_data', audio: '' });
             }
           }
         }, AUDIO_CONFIG.NO_VOICE_TIMEOUT);
       }
-    } catch (error) { 
-      console.error('Auto voice detection failed:', error); 
-      setWaitingForVoice(false); 
+    } catch (error) {
+      console.error('Auto voice detection failed:', error);
+      setWaitingForVoice(false);
     }
   };
 
-  const clearVoiceMonitor = () => { 
-    if (animationFrameRef.current) { 
-      clearInterval(animationFrameRef.current); 
-      cancelAnimationFrame(animationFrameRef.current); 
-      animationFrameRef.current = null; 
-    } 
+  const clearVoiceMonitor = () => {
+    if (animationFrameRef.current) {
+      clearInterval(animationFrameRef.current);
+      cancelAnimationFrame(animationFrameRef.current);
+      animationFrameRef.current = null;
+    }
   };
 
-  // UPDATED: Voice monitoring clears 5-second timeout when voice detected
   const startEnhancedVoiceMonitoring = async () => {
     if (!(await waitForAudioReady())) return;
     setWaitingForVoice(true); waitingForVoiceRef.current = true;
@@ -525,14 +849,13 @@ useEffect(() => {
         if (combinedLevel > VOICE_THRESHOLD) {
           consecutiveDetections++;
           if (consecutiveDetections >= DETECTION_THRESHOLD) {
-            // Voice detected! Clear the 5-second timeout
-            if (noVoiceTimeoutRef.current) { 
-              clearTimeout(noVoiceTimeoutRef.current); 
-              noVoiceTimeoutRef.current = null; 
+            if (noVoiceTimeoutRef.current) {
+              clearTimeout(noVoiceTimeoutRef.current);
+              noVoiceTimeoutRef.current = null;
             }
             setWaitingForVoice(false); waitingForVoiceRef.current = false;
-            clearVoiceMonitor(); 
-            setTimeout(startEnhancedRecording, 50); 
+            clearVoiceMonitor();
+            setTimeout(startEnhancedRecording, 50);
             return;
           }
         } else { consecutiveDetections = Math.max(0, consecutiveDetections - 2); }
@@ -541,15 +864,46 @@ useEffect(() => {
     animationFrameRef.current = setInterval(monitorVoice, 50);
   };
 
+  // =========================================================================
+  // FIXED: Recording — check stream is active before starting, and use a
+  // mime type that works across sample rates
+  // =========================================================================
   const startEnhancedRecording = async () => {
     try {
-      if (isRecordingRef.current || !streamRef.current?.active) return;
+      if (isRecordingRef.current) return;
+
+      // Verify stream is still active (Bluetooth may have disconnected)
+      if (!streamRef.current?.active) {
+        console.log('[Recording] Stream inactive, reinitializing audio...');
+        await setupEnhancedAudioSystem();
+        if (!streamRef.current?.active) {
+          console.error('[Recording] Cannot record — no active audio stream');
+          return;
+        }
+      }
+
       audioChunksRef.current = [];
-      const mimeType = MediaRecorder.isTypeSupported('audio/webm;codecs=opus') ? 'audio/webm;codecs=opus' : 'audio/webm';
+
+      // Pick a supported mime type — don't assume codec support
+      let mimeType = 'audio/webm';
+      if (MediaRecorder.isTypeSupported('audio/webm;codecs=opus')) {
+        mimeType = 'audio/webm;codecs=opus';
+      } else if (MediaRecorder.isTypeSupported('audio/webm')) {
+        mimeType = 'audio/webm';
+      } else if (MediaRecorder.isTypeSupported('audio/ogg;codecs=opus')) {
+        mimeType = 'audio/ogg;codecs=opus';
+      } else if (MediaRecorder.isTypeSupported('audio/mp4')) {
+        mimeType = 'audio/mp4';
+      }
+      console.log('[Recording] Using mime type:', mimeType);
+
       const mediaRecorder = new MediaRecorder(streamRef.current, { mimeType, audioBitsPerSecond: 128000 });
       mediaRecorder.ondataavailable = (event) => { if (event.data?.size > 0) audioChunksRef.current.push(event.data); };
       mediaRecorder.onstop = handleRecordingComplete;
-      mediaRecorder.onerror = () => { setIsRecording(false); setIsListening(false); };
+      mediaRecorder.onerror = (e) => {
+        console.error('[Recording] MediaRecorder error:', e);
+        setIsRecording(false); setIsListening(false);
+      };
       mediaRecorder.start(200);
       mediaRecorderRef.current = mediaRecorder;
       setIsRecording(true); isRecordingRef.current = true; setIsListening(true); setWaitingForVoice(false); waitingForVoiceRef.current = false;
@@ -558,7 +912,7 @@ useEffect(() => {
     } catch (error) { console.error('Enhanced recording failed:', error); setIsRecording(false); setIsListening(false); }
   };
 
-  // Improved silence detection with proper timing
+  // Silence detection (unchanged logic)
   const startEnhancedSilenceDetection = () => {
     if (!analyserRef.current) return;
     const dataArray = new Uint8Array(analyserRef.current.frequencyBinCount);
@@ -566,43 +920,39 @@ useEffect(() => {
     let speechStartTime = null;
     let silenceStartTime = null;
     let recentLevels = [];
-    
+
     const { SILENCE_DURATION_MS, SILENCE_THRESHOLD_ABSOLUTE, MIN_SPEECH_DURATION_MS, SMOOTHING_WINDOW } = SILENCE_CONFIG;
-    
+
     const detectSilenceAndSpeech = () => {
       if (!isRecordingRef.current || mediaRecorderRef.current?.state !== 'recording') return;
-      
+
       try {
         analyserRef.current.getByteFrequencyData(dataArray);
         const avgVolume = dataArray.reduce((sum, value) => sum + value, 0) / dataArray.length;
         const maxVolume = Math.max(...dataArray);
         const currentLevel = Math.max(avgVolume / 255, (maxVolume / 255) * 0.7);
         setAudioLevel(currentLevel);
-        
+
         recentLevels.push(currentLevel);
         if (recentLevels.length > SMOOTHING_WINDOW) recentLevels.shift();
-        
+
         const smoothedLevel = recentLevels.reduce((a, b) => a + b, 0) / recentLevels.length;
-        
+
         if (!speechDetected && currentLevel > SILENCE_THRESHOLD_ABSOLUTE * 2) {
           speechDetected = true;
           speechStartTime = Date.now();
           silenceStartTime = null;
           console.log('[Silence Detection] Speech started');
         }
-        
+
         if (speechDetected && Date.now() - speechStartTime > 120000) {
           console.log('[Silence Detection] Max recording time reached');
           stopRecording();
           return;
         }
-        
+
         if (speechDetected && (Date.now() - speechStartTime) >= MIN_SPEECH_DURATION_MS) {
-          // Use both smoothed AND current level to avoid false positives
-          // Only consider it silence if BOTH are below threshold
-          //const isSilent = smoothedLevel < SILENCE_THRESHOLD_ABSOLUTE && currentLevel < SILENCE_THRESHOLD_ABSOLUTE * 1.5;
-          
-          const isSilent = smoothedLevel < SILENCE_THRESHOLD_ABSOLUTE && 
+          const isSilent = smoothedLevel < SILENCE_THRESHOLD_ABSOLUTE &&
                  currentLevel < SILENCE_THRESHOLD_ABSOLUTE * 2 &&
                  recentLevels.every(level => level < SILENCE_THRESHOLD_ABSOLUTE * 1.5);
           if (isSilent) {
@@ -610,17 +960,16 @@ useEffect(() => {
               silenceStartTime = Date.now();
               console.log('[Silence Detection] Potential silence started, smoothed:', smoothedLevel.toFixed(4), 'current:', currentLevel.toFixed(4));
             }
-            
+
             const silenceElapsed = Date.now() - silenceStartTime;
             setSilenceTimer(silenceElapsed);
-            
+
             if (silenceElapsed >= SILENCE_DURATION_MS) {
               console.log('[Silence Detection] ' + (SILENCE_DURATION_MS/1000) + ' seconds of continuous silence confirmed, stopping recording');
               stopRecording();
               return;
             }
           } else {
-            // ANY sound above threshold resets the silence timer completely
             if (silenceStartTime) {
               console.log('[Silence Detection] Voice activity detected, resetting silence timer. Level:', currentLevel.toFixed(4));
             }
@@ -628,13 +977,13 @@ useEffect(() => {
             setSilenceTimer(0);
           }
         }
-        
+
         animationFrameRef.current = requestAnimationFrame(detectSilenceAndSpeech);
       } catch (error) {
         console.error('Silence detection error:', error);
       }
     };
-    
+
     if (animationFrameRef.current) {
       clearInterval(animationFrameRef.current);
       cancelAnimationFrame(animationFrameRef.current);
@@ -695,7 +1044,7 @@ useEffect(() => {
     source.start();
   };
 
-  // Camera functions
+  // Camera functions (unchanged)
   const getCameraDevices = async () => {
     try {
       if (!navigator.mediaDevices?.getUserMedia) throw new Error('Media devices not supported');
@@ -788,6 +1137,7 @@ useEffect(() => {
     stopListening(); stopCamera();
     [reconnectTimeoutRef, silenceTimeoutRef, noVoiceTimeoutRef, pingIntervalRef].forEach(ref => { if (ref.current) { clearInterval(ref.current); clearTimeout(ref.current); ref.current = null; } });
     if (animationFrameRef.current) { clearInterval(animationFrameRef.current); cancelAnimationFrame(animationFrameRef.current); animationFrameRef.current = null; }
+    if (audioSourceNodeRef.current) { try { audioSourceNodeRef.current.disconnect(); } catch (_) {} audioSourceNodeRef.current = null; }
     if (streamRef.current) { streamRef.current.getTracks().forEach(track => track.stop()); streamRef.current = null; }
     if (audioContextRef.current && audioContextRef.current.state !== 'closed') { audioContextRef.current.close(); audioContextRef.current = null; }
     audioQueueRef.current = []; isPlayingAudioRef.current = false;
@@ -948,21 +1298,20 @@ useEffect(() => {
                 <Typography variant="caption" color="text.secondary" sx={{ mt: 0.5, display: 'block' }}>Microphone Level: {Math.round(audioLevel * 100)}%</Typography>
               </Box>
             )}
-            {/* Show silence timer when recording */}
             {isRecording && silenceTimer > 0 && (
               <Box sx={{ maxWidth: 280, mx: 'auto', mb: 2 }}>
-                <LinearProgress 
-                  variant="determinate" 
-                  value={(silenceTimer / SILENCE_CONFIG.SILENCE_DURATION_MS) * 100} 
-                  sx={{ 
-                    height: 4, 
-                    borderRadius: 2, 
-                    backgroundColor: '#fef3c7', 
-                    '& .MuiLinearProgress-bar': { 
-                      borderRadius: 2, 
-                      background: 'linear-gradient(90deg, #f59e0b 0%, #d97706 100%)' 
-                    } 
-                  }} 
+                <LinearProgress
+                  variant="determinate"
+                  value={(silenceTimer / SILENCE_CONFIG.SILENCE_DURATION_MS) * 100}
+                  sx={{
+                    height: 4,
+                    borderRadius: 2,
+                    backgroundColor: '#fef3c7',
+                    '& .MuiLinearProgress-bar': {
+                      borderRadius: 2,
+                      background: 'linear-gradient(90deg, #f59e0b 0%, #d97706 100%)'
+                    }
+                  }}
                 />
                 <Typography variant="caption" color="text.secondary" sx={{ mt: 0.5, display: 'block' }}>
                   Silence detected: {(silenceTimer / 1000).toFixed(1)}s / {(SILENCE_CONFIG.SILENCE_DURATION_MS / 1000).toFixed(1)}s

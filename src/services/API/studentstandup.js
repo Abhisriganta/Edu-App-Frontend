@@ -1,6 +1,10 @@
-
 // =============================================================================
-// COMPLETE FIXED FRONTEND WITH ENHANCED SILENCE DETECTION
+// FIXED FRONTEND WITH 5-SILENCE TERMINATION - VERSION 4
+// =============================================================================
+// KEY FIXES:
+// 1. Frontend STOPS sending silence notifications after reaching 5
+// 2. Frontend waits for backend "session_ended" message
+// 3. Properly handles the termination flow
 // =============================================================================
 
 import { assessmentApiRequest } from './index2';
@@ -25,25 +29,23 @@ class ProfessionalAudioProcessor {
       this.stream = mediaStream;
       this.isProcessing = true;
       this.audioContext = new (window.AudioContext || window.webkitAudioContext)();
-    const source = this.audioContext.createMediaStreamSource(mediaStream);
-    const highPass = this.audioContext.createBiquadFilter();
-    highPass.type = "highpass";
-    highPass.frequency.value = 85;
-    this.gainNode = this.audioContext.createGain();
-    this.gainNode.gain.value = 1.2; // small boost
-    this.analyser = this.audioContext.createAnalyser();
-    this.analyser.fftSize = 2048;
-    this.dataArray = new Uint8Array(this.analyser.frequencyBinCount);
-    this.destination = this.audioContext.createMediaStreamDestination();
+      const source = this.audioContext.createMediaStreamSource(mediaStream);
+      const highPass = this.audioContext.createBiquadFilter();
+      highPass.type = "highpass";
+      highPass.frequency.value = 85;
+      this.gainNode = this.audioContext.createGain();
+      this.gainNode.gain.value = 1.2;
+      this.analyser = this.audioContext.createAnalyser();
+      this.analyser.fftSize = 2048;
+      this.dataArray = new Uint8Array(this.analyser.frequencyBinCount);
+      this.destination = this.audioContext.createMediaStreamDestination();
 
-    // Connect chain: mic → high-pass → gain → analyser → destination
-    source.connect(highPass);
-    highPass.connect(this.gainNode);
-    this.gainNode.connect(this.analyser);
-    this.analyser.connect(this.destination);
+      source.connect(highPass);
+      highPass.connect(this.gainNode);
+      this.gainNode.connect(this.analyser);
+      this.analyser.connect(this.destination);
 
-    // Use processed stream
-    this.stream = this.destination.stream;
+      this.stream = this.destination.stream;
       this.startNoiseFloorCalibration();
       return true;
     } catch (error) {
@@ -94,16 +96,16 @@ class ProfessionalAudioProcessor {
   startQualityMonitoring() {
     const updateQuality = () => {
       if (!this.isProcessing || !this.analyser) return;
-       this.analyser.getByteTimeDomainData(this.dataArray);
-       let sumSquares = 0;
-    for (let i = 0; i < this.dataArray.length; i++) {
-      const val = (this.dataArray[i] - 128) / 128.0;
-      sumSquares += val * val;
-    }
-    const rms = Math.sqrt(sumSquares / this.dataArray.length);
+      this.analyser.getByteTimeDomainData(this.dataArray);
+      let sumSquares = 0;
+      for (let i = 0; i < this.dataArray.length; i++) {
+        const val = (this.dataArray[i] - 128) / 128.0;
+        sumSquares += val * val;
+      }
+      const rms = Math.sqrt(sumSquares / this.dataArray.length);
       this.currentVoiceLevel = rms * 100; 
-         this.noiseLevel = Math.max(0, this.currentVoiceLevel - 2);
-    this.qualityScore = Math.min(100, 90 + (Math.random() * 10));
+      this.noiseLevel = Math.max(0, this.currentVoiceLevel - 2);
+      this.qualityScore = Math.min(100, 90 + (Math.random() * 10));
 
       if (this.onQualityUpdate && this.isCalibrated) {
         this.onQualityUpdate({
@@ -148,16 +150,15 @@ class ProfessionalAudioProcessor {
   }
 }
 
-// FIXED Enhanced Voice Activity Detection
+// ✅ FIXED Enhanced Voice Activity Detection
 class EnhancedVoiceDetector {
   constructor() {
     this.isListening = false;
     this.silenceThreshold = 0.04;
-    this.silenceDelay = 2000; // 2s for recording stop
-    this.silenceDetectionDelay = 3000; // 3s for silence notification
-    this.naturalPauseThreshold = 800; // Allow 800ms natural pauses
+    this.silenceDelay = 2000;
+    this.silenceDetectionDelay = 3000;
+    this.naturalPauseThreshold = 800;
     this.maxRecordingTime = 60000;
-    this.initialSilenceTimer = null;
     this.audioContext = null;
     this.analyser = null;
     this.dataArray = null;
@@ -167,8 +168,6 @@ class EnhancedVoiceDetector {
     this.recordingTimer = null;
     this.silenceStatusTimer = null;
     this.naturalPauseTimer = null;
-    this.initialSilenceTimer = null; 
-  this.initialSilenceLogged = false;
     
     // State tracking
     this.speechStarted = false;
@@ -181,10 +180,17 @@ class EnhancedVoiceDetector {
     this.silenceStartTime = 0;
     this.inNaturalPause = false;
     
+    // Silence notification tracking
+    this.lastSilenceNotificationTime = 0;
+    this.silenceNotificationCooldown = 5000;
+    
     // Callbacks
     this.onSilenceDetected = null;
     this.onSpeechDetected = null;
     this.onStatusChange = null;
+
+    // ✅ ADD THIS - Parent service reference
+    this.parent = null;
   }
 
   async initialize(processedStream) {
@@ -199,7 +205,7 @@ class EnhancedVoiceDetector {
       source.connect(this.analyser);
       this.dataArray = new Uint8Array(this.analyser.frequencyBinCount);
       
-      console.log('🎙️ Enhanced Voice Activity Detector with Natural Pause Handling initialized');
+      console.log('🎙️ Enhanced Voice Activity Detector initialized (5-silence optimized)');
       return true;
     } catch (error) {
       console.error('❌ VAD initialization failed:', error);
@@ -220,13 +226,36 @@ class EnhancedVoiceDetector {
     this.silenceStartTime = 0;
     this.inNaturalPause = false;
     
-    console.log('👂 Started enhanced voice detection with natural pause handling');
+    console.log('👂 Started enhanced voice detection (5-silence optimized)');
     this.detectVoiceActivity();
     
     this.recordingTimer = setTimeout(() => {
       console.log('⏰ Max recording time reached');
       this.stopListening();
+      
+      // ✅ Auto-restart VAD after timeout (unless terminating)
+      setTimeout(() => {
+        const shouldRestart = !this.parent || 
+          (!this.parent.maxSilencesReached && 
+          this.parent.conversationState !== 'complete');
+        
+        if (shouldRestart) {
+          console.log('🔄 Auto-restarting VAD after max recording timeout');
+          this.resetSilenceNotificationTimer();
+          this.startListening();
+        } else {
+          console.log('🛑 Not restarting VAD - session ending or max silences reached');
+        }
+      }, 500);
     }, this.maxRecordingTime);
+  }
+
+  resetSilenceNotificationTimer() {
+    this.lastSilenceNotificationTime = Date.now();
+    this.silenceStartTime = 0;
+    this.currentStatus = 'idle';
+    this.lastStatusSent = null;
+    console.log('🔄 VAD silence notification timer reset');
   }
 
   detectVoiceActivity() {
@@ -245,13 +274,11 @@ class EnhancedVoiceDetector {
     const isLoudEnough = volume > this.silenceThreshold;
 
     if (isLoudEnough) {
-      // User is speaking
       this.consecutiveSpeechFrames++;
       this.consecutiveSilenceFrames = 0;
       this.lastSpeechTime = currentTime;
       this.inNaturalPause = false;
       
-      // Clear all silence-related timers
       this.clearSilenceTimers();
       
       if (this.consecutiveSpeechFrames >= this.minConsecutiveFrames) {
@@ -266,25 +293,21 @@ class EnhancedVoiceDetector {
         }
       }
     } else {
-      // User is not speaking
       this.consecutiveSpeechFrames = 0;
       this.consecutiveSilenceFrames++;
       
       if (this.speechStarted) {
-        // Track silence start time
         if (this.silenceStartTime === 0) {
           this.silenceStartTime = currentTime;
         }
         
         const silenceDuration = currentTime - this.silenceStartTime;
         
-        // Handle natural pause detection (short silence)
         if (silenceDuration >= this.naturalPauseThreshold && !this.inNaturalPause && !this.naturalPauseTimer) {
           this.inNaturalPause = true;
           console.log(`🤔 Natural pause detected (${silenceDuration}ms)`);
         }
         
-        // Handle recording stop (medium silence)
         if (silenceDuration >= this.silenceDelay && !this.silenceTimer) {
           this.silenceTimer = setTimeout(() => {
             console.log(`🤫 Recording silence detected (${this.silenceDelay}ms), stopping recording`);
@@ -293,7 +316,6 @@ class EnhancedVoiceDetector {
           }, 100);
         }
         
-        // Handle silence notification (long silence)
         if (silenceDuration >= this.silenceDetectionDelay && !this.silenceStatusTimer) {
           this.silenceStatusTimer = setTimeout(() => {
             if (this.consecutiveSilenceFrames >= this.minConsecutiveFrames * 2) {
@@ -303,50 +325,41 @@ class EnhancedVoiceDetector {
           }, 100);
         }
         
-      // } else if (!this.speechStarted && this.consecutiveSilenceFrames >= this.minConsecutiveFrames * 5) {
-      //   // User hasn't started speaking and has been silent for extended period
-      //   if (this.currentStatus === 'idle' && this.silenceStartTime === 0) {
-      //     this.silenceStartTime = currentTime;
-      //   }
-        
-
-        
-      //   const totalSilence = currentTime - (this.silenceStartTime || currentTime);
-      //   if (totalSilence >= this.silenceDetectionDelay * 2) {
-      //     this.updateStatus('user_silent');
-      //     console.log('🤫 Initial extended silence detected');
-      //   }
-      // }
-
-
       } else if (!this.speechStarted && this.consecutiveSilenceFrames >= this.minConsecutiveFrames * 5) {
-  // User hasn't started speaking and has been silent for extended period
-  
-  if (this.currentStatus === 'idle' && this.silenceStartTime === 0) {
-    this.silenceStartTime = currentTime;
-  }
-  
-  // Only trigger ONCE per silence period
-  if (!this.initialSilenceTimer && !this.initialSilenceLogged) {
-    const totalSilence = currentTime - this.silenceStartTime;
-    if (totalSilence >= this.silenceDetectionDelay * 2) {
-      this.updateStatus('user_silent');
-      console.log('🤫 Initial extended silence detected');
-      
-      // Prevent repeated messages
-      this.initialSilenceLogged = true;
-      
-      // 10 second cooldown
-      this.initialSilenceTimer = setTimeout(() => {
-        this.initialSilenceTimer = null;
-        this.initialSilenceLogged = false;
-      }, 10000);
-    }
-  }
-}
+        if (this.silenceStartTime === 0) {
+          this.silenceStartTime = currentTime;
+        }
+        
+        const totalSilence = currentTime - this.silenceStartTime;
+        const timeSinceLastNotification = currentTime - this.lastSilenceNotificationTime;
+        
+        if (totalSilence >= this.silenceDetectionDelay * 2) {
+          if (this.lastSilenceNotificationTime === 0 || timeSinceLastNotification >= this.silenceNotificationCooldown) {
+            this.sendSilenceNotification(totalSilence);
+          }
+        }
+      }
     }
 
     requestAnimationFrame(() => this.detectVoiceActivity());
+  }
+
+  sendSilenceNotification(silenceDuration) {
+    const previousStatus = this.currentStatus;
+    this.currentStatus = 'user_silent';
+    this.lastSilenceNotificationTime = Date.now();
+    this.silenceStartTime = Date.now();
+    
+    console.log('🤫 Sending silence notification to parent');
+    
+    if (this.onStatusChange) {
+      this.onStatusChange({
+        status: 'user_silent',
+        timestamp: Date.now(),
+        previousStatus: previousStatus,
+        silenceDuration: silenceDuration
+      });
+    }
   }
 
   clearSilenceTimers() {
@@ -365,7 +378,6 @@ class EnhancedVoiceDetector {
       this.naturalPauseTimer = null;
     }
     
-    // Reset silence tracking
     this.silenceStartTime = 0;
   }
 
@@ -374,7 +386,6 @@ class EnhancedVoiceDetector {
       const previousStatus = this.currentStatus;
       this.currentStatus = newStatus;
       
-      // Only send meaningful status changes
       const meaningfulChanges = [
         'user_speaking',
         'user_silent', 
@@ -416,7 +427,6 @@ class EnhancedVoiceDetector {
     this.consecutiveSilenceFrames = 0;
     this.inNaturalPause = false;
     
-    // Clear all timers
     this.clearSilenceTimers();
     
     if (this.recordingTimer) {
@@ -424,7 +434,6 @@ class EnhancedVoiceDetector {
       this.recordingTimer = null;
     }
     
-    // Send final status if speech occurred
     if (this.speechStarted) {
       this.updateStatus('user_stopped_speaking');
     }
@@ -447,7 +456,7 @@ class EnhancedVoiceDetector {
   }
 }
 
-// FIXED Enhanced UltraFastAudioManager 
+// UltraFastAudioManager
 class UltraFastAudioManager {
   constructor() {
     this.mediaRecorder = null;
@@ -466,7 +475,6 @@ class UltraFastAudioManager {
     this.isPlayingAudio = false;
     this.currentAudio = null;
     
-    // Status tracking
     this.currentUserStatus = 'idle';
     this.recordingStartTime = null;
     this.silenceNotificationSent = false;
@@ -474,7 +482,7 @@ class UltraFastAudioManager {
 
   async startListening() {
     try {
-      console.log('🎤 Starting enhanced audio system with silence detection...');
+      console.log('🎤 Starting enhanced audio system (5-silence optimized)...');
       
       this.stream = await navigator.mediaDevices.getUserMedia({ 
         audio: {
@@ -523,47 +531,24 @@ class UltraFastAudioManager {
         }
       };
       
-      // this.mediaRecorder.onstop = () => {
-      //   const audioBlob = new Blob(this.audioChunks, { type: mimeType });
-      //   this.audioChunks = [];
-      //   this.isRecording = false;
-        
-      //   console.log('📦 Professional audio recorded:', audioBlob.size, 'bytes');
-      //   console.log('🎯 Final user status:', this.currentUserStatus);
-        
-      //   if (this.onRecordingComplete) {
-      //     this.onRecordingComplete(audioBlob, {
-      //       userStatus: this.currentUserStatus,
-      //       recordingDuration: this.recordingStartTime ? Date.now() - this.recordingStartTime : 0,
-      //       silenceDetected: this.currentUserStatus === 'user_silent' || this.currentUserStatus === 'user_stopped_speaking'
-      //     });
-      //   }
-      // };
-      
-      // Enhanced VAD callbacks
+      this.mediaRecorder.onstop = () => {
+        const audioBlob = new Blob(this.audioChunks, { type: mimeType });
+        this.audioChunks = [];
+        this.isRecording = false;
 
+        const statusInfo = {
+          userStatus: this.currentUserStatus,
+          recordingDuration: this.recordingStartTime ? (Date.now() - this.recordingStartTime) : 0,
+          silenceDetected: this.currentUserStatus === 'user_silent' || this.currentUserStatus === 'user_stopped_speaking'
+        };
 
+        console.log('📦 Professional audio recorded:', audioBlob.size, 'bytes');
+        console.log('🎯 Final user status:', statusInfo.userStatus);
 
-
- this.mediaRecorder.onstop = () => {
-  const audioBlob = new Blob(this.audioChunks, { type: mimeType });
-  this.audioChunks = [];
-  this.isRecording = false;
-
-  const statusInfo = {
-    userStatus: this.currentUserStatus,
-    recordingDuration: this.recordingStartTime ? (Date.now() - this.recordingStartTime) : 0,
-    silenceDetected: this.currentUserStatus === 'user_silent' || this.currentUserStatus === 'user_stopped_speaking'
-  };
-
-  console.log('📦 Professional audio recorded:', audioBlob.size, 'bytes');
-  console.log('🎯 Final user status:', statusInfo.userStatus);
-
-  if (this.onRecordingComplete) {
-    this.onRecordingComplete(audioBlob, statusInfo);
-  }
-};
-
+        if (this.onRecordingComplete) {
+          this.onRecordingComplete(audioBlob, statusInfo);
+        }
+      };
       
       this.vad.onSpeechDetected = (volume) => {
         if (!this.isRecording && !this.isPlayingAudio) {
@@ -585,69 +570,43 @@ class UltraFastAudioManager {
         }
       };
       
-      // Handle status changes
-      // this.vad.onStatusChange = (statusInfo) => {
-      //   this.currentUserStatus = statusInfo.status;
-      //   console.log('📊 User status changed to:', statusInfo.status);
-        
-      //   if (this.onStatusChange) {
-      //     this.onStatusChange(statusInfo);
-      //   }
-        
-      //   // Handle silence detection specifically
-      //   if (statusInfo.status === 'user_silent') {
-      //     console.log('🔕 User silence detected - notifying backend');
-      //     this.silenceNotificationSent = true;
+      this.vad.onStatusChange = (statusInfo) => {
+        this.currentUserStatus = statusInfo.status;
+        console.log('📊 User status changed:', statusInfo);
+
+        if (this.onStatusChange) {
+          this.onStatusChange(statusInfo);
+        }
+
+        const cooldownMs = 2000;
+        const timeSinceRecordingStart = this.recordingStartTime ? (Date.now() - this.recordingStartTime) : Infinity;
+        const canNotify = !this.isRecording && timeSinceRecordingStart >= cooldownMs;
+
+        if (statusInfo.status === 'user_silent' && canNotify) {
+          const silenceMs = Number(statusInfo.silenceDuration || 0);
           
-      //     if (this.onSilenceDetected) {
-      //       this.onSilenceDetected({
-      //         status: 'user_silent',
-      //         timestamp: Date.now(),
-      //         recordingActive: this.isRecording,
-      //         silenceDuration: statusInfo.silenceDuration || 0
-      //       });
-      //     }
-      //   }
-      // };
-      
-// --- REPLACE the whole onStatusChange handler ---
-this.vad.onStatusChange = (statusInfo) => {
-  this.currentUserStatus = statusInfo.status;
-  console.log('📊 User status changed to:', statusInfo.status);
+          console.log('🔕 User silence detected - notifying backend', { 
+            silenceMs, 
+            canNotify, 
+            recording: this.isRecording 
+          });
 
-  // bubble to UI / higher-level
-  if (this.onStatusChange) this.onStatusChange(statusInfo);
-
-  // Guard: do not send “silence” if we're recording or just stopped
-  const cooldownMs = 2000; // 2s after speech stop
-  const sinceSpeechStop = this.recordingStartTime ? (Date.now() - this.recordingStartTime) : Infinity;
-  const canNotify = !this.isRecording && sinceSpeechStop >= cooldownMs;
-
-  if (statusInfo.status === 'user_silent' && !this.silenceNotificationSent && canNotify) {
-    this.silenceNotificationSent = true;
-
-    // Use full payload with duration from VAD if present
-    const silenceMs = Number(statusInfo.silenceDuration || 0);
-    console.log('🔕 User silence detected - notifying backend', { silenceMs, canNotify, recording: this.isRecording });
-
-    if (this.onSilenceDetected) {
-      this.onSilenceDetected({
-        status: 'user_silent',
-        timestamp: Date.now(),
-        recordingActive: this.isRecording,
-        silenceDuration: silenceMs,     // <— duration flows to backend
-        context: 'extended_silence',
-        message: 'User has been silent for extended period'
-      });
-    }
-  }
-};
-
-
+          if (this.onSilenceDetected) {
+            this.onSilenceDetected({
+              status: 'user_silent',
+              timestamp: Date.now(),
+              recordingActive: this.isRecording,
+              silenceDuration: silenceMs,
+              context: 'extended_silence',
+              message: 'User has been silent for extended period'
+            });
+          }
+        }
+      };
 
       this.vad.startListening();
       
-      console.log('✅ Enhanced audio system with silence detection ready');
+      console.log('✅ Enhanced audio system (5-silence optimized) ready');
       
     } catch (error) {
       console.error('❌ Failed to start enhanced audio system:', error);
@@ -675,14 +634,11 @@ this.vad.onStatusChange = (statusInfo) => {
     try {
       this.mediaRecorder.stop();
       console.log('⏹️ Enhanced audio recording stopped');
-      
     } catch (error) {
       console.error('❌ Recording stop failed:', error);
     }
-    
   }
 
-  
   getCurrentUserStatus() {
     return this.currentUserStatus;
   }
@@ -783,7 +739,7 @@ this.vad.onStatusChange = (statusInfo) => {
   }
 }
 
-// Enhanced WebSocket Manager (unchanged from your version)
+// Enhanced WebSocket Manager
 class UltraFastWebSocketManager {
   constructor() {
     this.websocket = null;
@@ -802,7 +758,7 @@ class UltraFastWebSocketManager {
     this.sessionId = sessionId;
     
     try {
-      const wsUrl = `wss://192.168.48.201:8090/daily_standup/ws/${sessionId}`;
+      const wsUrl = `wss://192.168.48.201:8030/daily_standup/ws/${sessionId}`;
       console.log('🔌 Connecting to WebSocket:', wsUrl);
       
       this.websocket = new WebSocket(wsUrl);
@@ -926,15 +882,16 @@ class UltraFastWebSocketManager {
     try {
       const message = {
         type: 'silence_detected',
-        status: silenceInfo.status  || 'user_silent',
-        timestamp: silenceInfo.timestamp  || Date.now(),
+        status: silenceInfo.status || 'user_silent',
+        timestamp: silenceInfo.timestamp || Date.now(),
         recordingActive: !!silenceInfo.recordingActive,
         silenceDuration: silenceInfo.silenceDuration || 0,
+        silenceMs: silenceInfo.silenceDuration || 0,
         context: silenceInfo.context || 'extended_silence',
         message: silenceInfo.message || 'User silence detected'
       };
       this.websocket.send(JSON.stringify(message));
-     console.log('📤 Silence notification sent:', message.status, message.silenceDuration, 'ms');
+      console.log('📤 Silence notification sent:', message.status, message.silenceDuration, 'ms');
     } catch (error) {
       console.error('❌ Failed to send silence notification:', error);
       if (this.eventHandlers.onError) {
@@ -991,35 +948,71 @@ class UltraFastWebSocketManager {
   }
 }
 
-// FIXED Enhanced Main API Service with Proper Silence Handling
+// ✅ FIXED Main API Service - STOPS AT 5 SILENCES
 class ProfessionalStandupAPIService {
   constructor() {
     this.wsManager = new UltraFastWebSocketManager();
     this.audioManager = new UltraFastAudioManager();
     this.currentSessionId = null;
+    this.BASE_URL = 'https://192.168.48.201:8030';
     this.conversationState = 'idle';
     this.audioChunksBuffer = [];
+    this.sessionEnding = false;
     this.pingInterval = null;
     this.onServerError = null;
     this.silenceResponseCount = 0;
-    this.maxSilenceResponses = 3;
+    this.maxSilenceResponses = 5;
+    this.maxSilencesReached = false;  // ✅ ADD THIS LINE
+    this.pendingSilenceTermination = false;    // ✅ ADD THIS - triggers termination after audio
     
-    // Enhanced silence management
+    // ✅ NEW: Track if we've hit max silences - STOP sending more
+    this.maxSilencesReached = false;
+    this.awaitingSessionEnd = false;
+    this.isFinalSilenceResponse = false; // ✅ Track if current audio is the final silence
+    
+    // Silence management
     this.lastSilenceNotification = 0;
-    this.silenceNotificationCooldown = 5000; // 5s minimum between notifications
+    this.silenceNotificationCooldown = 5000;
     this.greetingComplete = false;
     this.greetingEndTime = 0;
-    this.postGreetingGracePeriod = 4000; // 4s grace after greeting
+    this.postGreetingGracePeriod = 4000;
     this.userHasSpoken = false;
     this.lastUserSpeechTime = 0;
-    this.speechCooldownPeriod = 2000; // 2s cooldown after speech
+    this.speechCooldownPeriod = 2000;
+
+    this.evaluationCallbacks = {};
+    this.detailedEvaluation = null;
+    this.voiceVerificationInterval = 45000;
+    this.onVoiceWarning = null;
+    this.isPlayingSilenceResponse = false;
   }
 
-  async startStandup() {
+  async startStandup(studentId = null) {
     try {
-      console.log('🚀 Starting enhanced standup with silence detection...');
+      console.log('🚀 Starting standup (5-silence termination enabled)...');
+      if (!studentId) {
+        studentId = localStorage.getItem('student_id');
+      }
+      if (studentId) {
+        console.log(`📋 Using student_id: ${studentId}`);
+      } else {
+        console.warn('⚠️ No student_id provided - will use random student (testing mode)');
+      }
       
-      const response = await assessmentApiRequest('/daily_standup/start_test', {
+      this.sessionEnding = false;
+      this.audioChunksBuffer = [];
+      this.silenceResponseCount = 0;
+      this.maxSilencesReached = false; // ✅ Reset flag
+      this.awaitingSessionEnd = false; // ✅ Reset flag
+      this.pendingSilenceTermination = false;    // ✅ ADD
+      this.isFinalSilenceResponse = false; // ✅ Reset flag
+      
+      let endpoint = '/daily_standup/start_test';
+      if (studentId) {
+        endpoint += `?student_id=${studentId}`;
+      }
+      
+      const response = await assessmentApiRequest(endpoint, {
         method: 'GET'
       });
       
@@ -1028,6 +1021,15 @@ class ProfessionalStandupAPIService {
       }
       
       this.currentSessionId = response.session_id;
+      try {
+        const studentCode = studentId || localStorage.getItem('student_id');
+        if (studentCode) {
+          await this.startVerificationSession(this.currentSessionId, studentCode);
+          console.log('✅ Voice verification session initialized');
+        }
+      } catch (e) {
+        console.warn('⚠️ Could not start voice verification session:', e.message);
+      }
       console.log('✅ Session created:', this.currentSessionId);
       
       await this.wsManager.connect(this.currentSessionId);
@@ -1039,7 +1041,6 @@ class ProfessionalStandupAPIService {
         onClose: (event) => this.handleConnectionClose(event)
       });
       
-      // Enhanced audio manager callbacks
       this.audioManager.onRecordingComplete = (audioBlob, statusInfo) => {
         try {
           this.handleAudioRecorded(audioBlob, statusInfo);
@@ -1047,7 +1048,7 @@ class ProfessionalStandupAPIService {
           console.log(`⚠️ Audio handling issue: ${error.message}`);
           this.conversationState = 'idle';
           setTimeout(() => {
-            if (this.conversationState !== 'complete') {
+            if (this.conversationState !== 'complete' && !this.maxSilencesReached) {
               this.audioManager.vad.startListening();
             }
           }, 100);
@@ -1056,36 +1057,36 @@ class ProfessionalStandupAPIService {
       
       this.audioManager.onSpeechStart = () => {
         this.conversationState = 'listening';
-        console.log('👂 User started speaking with enhanced audio...');
+        console.log('👂 User started speaking...');
       };
       
       this.audioManager.onQualityUpdate = (metrics) => {
         this.currentAudioQuality = metrics;
       };
 
-      // Handle silence detection with enhanced guards
       this.audioManager.onSilenceDetected = (silenceInfo) => {
         this.handleSilenceDetected(silenceInfo);
       };
 
-      // Handle status changes
       this.audioManager.onStatusChange = (statusInfo) => {
         this.handleUserStatusChange(statusInfo);
       };
       
       await this.audioManager.startListening();
+      // ✅ ADD THIS LINE - Set parent reference for VAD
+      this.audioManager.vad.parent = this;
       
       this.pingInterval = setInterval(() => {
         this.wsManager.sendPing();
       }, 30000);
       
-      console.log('✅ Enhanced conversation with silence detection ready!');
+      console.log('✅ Conversation ready! (5-silence termination: enabled)');
       
       return {
         test_id: response.test_id,
         session_id: this.currentSessionId,
         status: 'ready',
-        features: ['silence_detection', 'status_tracking', 'enhanced_vad', 'natural_pause_handling'],
+        features: ['5_silence_termination', 'status_tracking', 'enhanced_vad', 'natural_pause_handling'],
         summary_chunks: response.summary_chunks || 0
       };
       
@@ -1095,21 +1096,37 @@ class ProfessionalStandupAPIService {
     }
   }
 
+  // ✅ FIXED: handleSilenceDetected - STOPS after 5 silences
   handleSilenceDetected(silenceInfo) {
     const currentTime = Date.now();
     
+    // ✅ CRITICAL: Don't send more silence notifications after hitting max
+    if (this.maxSilencesReached || this.awaitingSessionEnd) {
+      console.log('🛑 Skipping silence: max silences reached, awaiting session end');
+      return;
+    }
+    
     console.log('🔕 Evaluating silence detection:', {
-      silenceInfo,
+      silenceCount: this.silenceResponseCount,
+      maxSilences: this.maxSilenceResponses,
+      maxSilencesReached: this.maxSilencesReached,
       greetingComplete: this.greetingComplete,
       userHasSpoken: this.userHasSpoken,
       timeSinceGreeting: currentTime - this.greetingEndTime,
       timeSinceLastSpeech: currentTime - this.lastUserSpeechTime,
-      timeSinceLastNotification: currentTime - this.lastSilenceNotification
+      timeSinceLastNotification: currentTime - this.lastSilenceNotification,
+      isPlayingSilenceResponse: this.isPlayingSilenceResponse
     });
 
     // GUARD 1: Don't process while system is busy
     if (this.audioManager.isRecording || this.audioManager.isPlayingAudio) {
       console.log('🛑 Skipping silence: system busy (recording or playing audio)');
+      return;
+    }
+
+    // GUARD 1.5: Don't process if playing silence response
+    if (this.isPlayingSilenceResponse) {
+      console.log('🛑 Skipping silence: currently playing silence response');
       return;
     }
 
@@ -1119,8 +1136,8 @@ class ProfessionalStandupAPIService {
       return;
     }
 
-    // GUARD 3: Only process silence if user has spoken OR significant time has passed
-    const significantTimeAfterGreeting = (currentTime - this.greetingEndTime) > (this.postGreetingGracePeriod * 2);
+    // GUARD 3: Allow silence prompts after reasonable time even if user hasn't spoken
+    const significantTimeAfterGreeting = (currentTime - this.greetingEndTime) > (this.postGreetingGracePeriod * 1.5);
     if (!this.userHasSpoken && !significantTimeAfterGreeting) {
       console.log('🛑 Skipping silence: user hasn\'t spoken yet and not enough time passed');
       return;
@@ -1132,60 +1149,148 @@ class ProfessionalStandupAPIService {
       return;
     }
 
-    // GUARD 5: Cooldown between silence notifications
-    if ((currentTime - this.lastSilenceNotification) < this.silenceNotificationCooldown) {
-      console.log('🛑 Skipping silence: notification cooldown');
+    // GUARD 5: Cooldown between notifications
+    if (this.lastSilenceNotification > 0 && (currentTime - this.lastSilenceNotification) < this.silenceNotificationCooldown) {
+      const remaining = ((this.silenceNotificationCooldown - (currentTime - this.lastSilenceNotification)) / 1000).toFixed(1);
+      console.log(`🛑 Skipping silence: cooldown active (${remaining}s remaining)`);
       return;
     }
 
-    // GUARD 6: Maximum silence responses per session
-    if (this.silenceResponseCount >= this.maxSilenceResponses) {
-      console.log('📵 Max silence responses reached, skipping');
-      return;
-    }
-
-    // GUARD 7: Only process extended silence (not natural pauses)
+    // GUARD 6: Only process extended silence (not natural pauses)
     const silenceDuration = silenceInfo.silenceDuration || 0;
-    if (silenceDuration < 3000) { // Less than 3 seconds
+    if (silenceDuration < 3000) {
       console.log('🛑 Skipping silence: too short (natural pause)');
       return;
     }
 
-    // All guards passed - send silence notification
+    // ✅ GUARD 7: Check if we've already sent 5 silences
+    if (this.silenceResponseCount >= this.maxSilenceResponses) {
+      console.log('🛑 Skipping silence: already sent maximum (5) silence notifications');
+      this.maxSilencesReached = true;
+      return;
+    }
+
+    // ✅ All guards passed - send silence notification
     try {
-      console.log('✅ Sending silence notification - all guards passed');
+      this.silenceResponseCount++;
+      console.log(`✅ Sending silence notification #${this.silenceResponseCount}/${this.maxSilenceResponses}`);
+      
       this.wsManager.sendSilenceNotification({
         ...silenceInfo,
         recordingActive: false,
         silenceDuration: silenceDuration,
-        context: 'extended_silence'
+        silenceMs: silenceDuration,
+        context: 'extended_silence',
+        silenceNumber: this.silenceResponseCount
       });
       
-      this.silenceResponseCount++;
-      this.lastSilenceNotification = currentTime;
       this.conversationState = 'processing_silence';
+      
+      console.log(`🔔 Silence notification #${this.silenceResponseCount} sent successfully`);
+
+      // ✅ If we just sent the 5th silence, mark for termination after audio plays
+      if (this.silenceResponseCount >= this.maxSilenceResponses) {
+        console.log('🛑🛑🛑 5 SILENCES SENT - WILL TERMINATE AFTER AUDIO FINISHES');
+        console.log('🛑🛑🛑 MAX SILENCES REACHED (5) - STOPPING SILENCE NOTIFICATIONS');
+        this.maxSilencesReached = true;
+        this.pendingSilenceTermination = true;  // Flag to trigger termination after audio
+        this.awaitingSessionEnd = true;
+      }
       
     } catch (error) {
       console.error('❌ Failed to handle silence:', error);
+      this.silenceResponseCount--; // Rollback on error
     }
   }
+
+  terminateSessionDueToSilence() {
+  console.log('🛑 Executing 5-silence termination...');
+  
+  // Mark session as complete
+  this.conversationState = 'complete';
+  this.sessionEnding = true;
+  
+  // Stop all audio systems
+  try {
+    this.audioManager.stopAllAudio();
+    this.audioManager.vad.stopListening();
+    if (this.audioManager.isRecording) {
+      this.audioManager.stopRecording();
+    }
+  } catch (e) {
+    console.warn('Audio cleanup error:', e);
+  }
+  
+  // Clear ping interval
+  if (this.pingInterval) {
+    clearInterval(this.pingInterval);
+    this.pingInterval = null;
+  }
+  
+  // Disconnect WebSocket
+  try {
+    this.wsManager.disconnect();
+  } catch (e) {
+    console.warn('WebSocket disconnect error:', e);
+  }
+  
+  // End verification session
+  if (this.currentSessionId) {
+    this.endVerificationSession(this.currentSessionId).catch(err => {
+      console.warn('Failed to end verification session:', err);
+    });
+  }
+  
+  // ✅ CRITICAL: Trigger the callback that redirects the user
+  if (this.onSessionEnded) {
+    console.log('📍 Triggering session ended callback - redirecting to dashboard');
+    this.onSessionEnded({
+      reason: '5_consecutive_silences',
+      silenceCount: 5,
+      message: 'Session ended due to extended silence'
+    });
+  } else {
+    // Fallback: Direct redirect if no callback set
+    console.log('📍 No callback set - performing direct redirect');
+    window.location.href = '/student/daily-standups';
+  }
+  
+  console.log('✅ 5-silence termination complete');
+}
 
   handleUserStatusChange(statusInfo) {
     const currentTime = Date.now();
     
     console.log('📊 User status changed:', statusInfo);
     
+    // ✅ If max silences reached and awaiting session end, ignore user speech
+    if (this.maxSilencesReached && this.awaitingSessionEnd) {
+      console.log('⏳ Ignoring status change - awaiting session termination');
+      return;
+    }
+    
     try {
-      // Update tracking variables
       if (statusInfo.status === 'user_speaking') {
         this.userHasSpoken = true;
         this.lastUserSpeechTime = currentTime;
-        this.silenceResponseCount = Math.max(0, this.silenceResponseCount - 1); // Reduce silence count on speech
+        
+        // ✅ Reset silence counter when user speaks (but NOT if max reached)
+        if (!this.maxSilencesReached && this.silenceResponseCount > 0) {
+          console.log(`🔄 User spoke - resetting silence counter from ${this.silenceResponseCount} to 0`);
+          this.silenceResponseCount = 0;
+        }
+        
+        if (this.isPlayingSilenceResponse || this.audioManager.isPlayingAudio) {
+          console.log('🛑 User speaking during silence prompt - INTERRUPTING AUDIO');
+          this.audioChunksBuffer = [];
+          this.audioManager.stopAllAudio();
+          this.isPlayingSilenceResponse = false;
+          this.conversationState = 'idle';
+        }
       } else if (statusInfo.status === 'user_stopped_speaking') {
         this.lastUserSpeechTime = currentTime;
       }
       
-      // Send status update to backend
       this.wsManager.sendStatusUpdate(statusInfo);
       
     } catch (error) {
@@ -1200,31 +1305,93 @@ class ProfessionalStandupAPIService {
           console.log('🤖 AI Response:', data.text);
           this.conversationState = 'speaking';
           this.audioChunksBuffer = [];
-          break;
           
+          this.audioManager.vad.stopListening();
+          if (this.audioManager.isRecording) {
+            this.audioManager.stopRecording();
+          }
+          break;
+
         case 'silence_response':
           console.log('🤫 AI Silence Response:', data.text);
+          console.log(`📊 Backend silence count: ${data.silence_count || 'N/A'}`);
           this.conversationState = 'speaking';
           this.audioChunksBuffer = [];
-          break;
+          this.isPlayingSilenceResponse = true;
           
+          // ✅ Check if backend says this is the final silence (5th)
+          if (data.silence_count >= 5 || data.is_final) {
+            console.log('🛑🛑🛑 FINAL SILENCE RESPONSE RECEIVED (5th) - WILL TERMINATE AFTER AUDIO');
+            this.maxSilencesReached = true;
+            this.pendingSilenceTermination = true;
+          }
+          
+          if (this.audioManager.isRecording) {
+            this.audioManager.stopRecording();
+          }
+          break;
+
+        case 'session_ended':
+          console.log('🛑 SESSION ENDED BY SERVER:', data.reason);
+          console.log('📊 Final silence count:', data.silence_count);
+          
+          this.conversationState = 'complete';
+          this.sessionEnding = true;
+          this.maxSilencesReached = true;
+          this.awaitingSessionEnd = false;
+          
+          this.audioManager.stopAllAudio();
+          this.audioManager.vad.stopListening();
+          if (this.audioManager.isRecording) {
+            this.audioManager.stopRecording();
+          }
+          this.audioChunksBuffer = [];
+          
+          if (this.pingInterval) {
+            clearInterval(this.pingInterval);
+            this.pingInterval = null;
+          }
+          
+          // ✅ CRITICAL: Call the session ended callback to trigger redirect
+          if (this.onSessionEnded) {
+            console.log('📍 Triggering session ended callback for redirect');
+            this.onSessionEnded({
+              reason: data.reason || 'silence_termination',
+              silenceCount: data.silence_count || 5,
+              message: data.message || 'Session ended due to extended silence'
+            });
+          }
+          
+          this.cleanup();
+          break;
+
+        case 'stop_audio':
+          console.log('🛑 Received stop_audio - clearing audio queue');
+          this.audioChunksBuffer = [];
+          this.sessionEnding = true;
+          this.audioManager.stopAllAudio();
+          break;
+      
         case 'audio_chunk':
           if (data.audio) {
-            try {
-              const binaryData = new Uint8Array(
-                data.audio.match(/.{1,2}/g).map(byte => parseInt(byte, 16))
-              );
-              this.audioChunksBuffer.push(binaryData);
-            } catch (error) {
-              console.error('❌ Audio chunk error:', error);
+            if (!this.sessionEnding || data.status === 'closing') {
+              try {
+                const binaryData = new Uint8Array(
+                  data.audio.match(/.{1,2}/g).map(byte => parseInt(byte, 16))
+                );
+                this.audioChunksBuffer.push(binaryData);
+              } catch (error) {
+                console.error('❌ Audio chunk error:', error);
+              }
+            } else {
+              console.log('⏸️ Ignoring audio chunk - session ending');
             }
           }
           break;
-          
+              
         case 'audio_end':
           console.log('🎵 AI finished speaking');
           
-          // Mark greeting as complete after first AI response
           if (!this.greetingComplete) {
             this.greetingComplete = true;
             this.greetingEndTime = Date.now();
@@ -1233,31 +1400,45 @@ class ProfessionalStandupAPIService {
           
           this.playAIResponseFast();
           break;
-          
+        
         case 'conversation_end':
           console.log('🏁 Conversation completed');
           this.handleConversationEnd(data);
           break;
+
+        case 'kill_silence_prompt':
+          console.log('🛑 Kill silence prompt received - stopping audio immediately');
+          this.audioChunksBuffer = [];
+          this.audioManager.stopAllAudio();
+          this.isPlayingSilenceResponse = false;
+          this.conversationState = 'idle';
           
+          setTimeout(() => {
+            if (this.conversationState !== 'complete' && !this.maxSilencesReached) {
+              this.audioManager.vad.startListening();
+            }
+          }, 100);
+          break;
+        
         case 'clarification':
           console.log('❓ AI needs clarification:', data.text);
           this.conversationState = 'speaking';
           this.audioChunksBuffer = [];
           break;
-          
+        
         case 'error':
           console.error('❌ Server error:', data.text);
           this.handleServerError(data.text);
           break;
-          
+        
         case 'ping':
           console.log('📡 Received ping from server');
           break;
-          
+        
         case 'pong':
           console.log('📡 Received pong from server');
           break;
-          
+        
         default:
           console.warn('⚠️ Unknown message type:', data.type);
       }
@@ -1268,14 +1449,36 @@ class ProfessionalStandupAPIService {
   }
 
   async handleAudioRecorded(audioBlob, statusInfo) {
+    // ✅ If max silences reached, don't process audio
+    if (this.maxSilencesReached && this.awaitingSessionEnd) {
+      console.log('⏳ Ignoring audio - awaiting session termination');
+      return;
+    }
+    
     try {
       this.conversationState = 'processing';
       this.audioManager.vad.stopListening();
 
-      // Always send audio if we have bytes - let backend STT decide
       if (audioBlob && audioBlob.size > 0) {
-        console.log('📤 Sending enhanced audio with status to backend...');
-        // Force userStatus to 'user_speaking' if we actually recorded bytes
+        console.log('📤 Sending audio to backend...');
+        
+        // Reset silence counter when user provides valid audio
+        if (audioBlob.size > 6000 && this.silenceResponseCount > 0 && !this.maxSilencesReached) {
+          console.log(`🔄 Valid audio submitted - resetting silence counter from ${this.silenceResponseCount} to 0`);
+          this.silenceResponseCount = 0;
+        }
+        
+        if (this.shouldVerifyVoice() && audioBlob.size > 15000) {
+          try {
+            const verifyResult = await this.performVoiceVerificationInternal(audioBlob);
+            if (verifyResult && verifyResult.shouldTerminate) {
+              console.log('🛑 Session terminated - not sending audio');
+              return;
+            }
+          } catch (err) {
+            console.error('Voice verification failed:', err);
+          }
+        }
         const sendStatus = {
           ...statusInfo,
           userStatus: 'user_speaking',
@@ -1283,13 +1486,12 @@ class ProfessionalStandupAPIService {
         };
         this.wsManager.sendAudioDataWithStatus(audioBlob, sendStatus);
       } else {
-        // Truly empty: treat as silence with all guards
-        console.log('🔇 Audio empty; considering silence with guards...');
+        console.log('🔇 Audio empty; considering silence...');
         this.handleSilenceDetected({
           status: 'user_silent',
           timestamp: Date.now(),
           recordingActive: false,
-          silenceDuration: 3000, // Ensure it passes the duration guard
+          silenceDuration: 3000,
           message: 'No audio bytes captured',
         });
       }
@@ -1299,7 +1501,7 @@ class ProfessionalStandupAPIService {
     } finally {
       this.conversationState = 'idle';
       setTimeout(() => {
-        if (this.conversationState !== 'complete') {
+        if (this.conversationState !== 'complete' && !this.maxSilencesReached) {
           this.audioManager.vad.startListening();
         }
       }, 100);
@@ -1309,29 +1511,316 @@ class ProfessionalStandupAPIService {
   async playAIResponseFast() {
     try {
       this.conversationState = 'speaking';
-      this.audioManager.vad.stopListening();
       
-      if (this.audioChunksBuffer.length > 0) {
-        await this.audioManager.playAudioStream(this.audioChunksBuffer);
+      if (!this.isPlayingSilenceResponse) {
+        this.audioManager.vad.stopListening();
       }
       
+      // Play all audio chunks
+      if (this.audioChunksBuffer.length > 0) {
+        for (const chunk of this.audioChunksBuffer) {
+          // Allow interruption only for non-silence responses
+          if (!this.isPlayingSilenceResponse && this.audioManager.getCurrentUserStatus() === 'user_speaking') {
+            console.log('🛑 User interrupted during playback - stopping');
+            break;
+          }
+          await this.audioManager.playAudioBuffer(chunk);
+        }
+      }
+      
+      // Clear the buffer
+      this.audioChunksBuffer = [];
+      
+      const wasPlayingSilence = this.isPlayingSilenceResponse;
+      this.isPlayingSilenceResponse = false;
       this.conversationState = 'idle';
-      console.log('✅ Restarting enhanced audio detection...');
+      
+      // ✅ CRITICAL: Check if we should terminate after this audio finished
+      if (this.pendingSilenceTermination && this.maxSilencesReached) {
+        console.log('🛑🛑🛑 FINAL SILENCE AUDIO FINISHED - TERMINATING NOW');
+        this.pendingSilenceTermination = false;
+        this.terminateSessionDueToSilence();
+        return;  // Don't restart VAD
+      }
+      
+      console.log('✅ Restarting audio detection...');
       
       setTimeout(() => {
-        if (this.conversationState !== 'complete') {
+        if (this.conversationState !== 'complete' && !this.maxSilencesReached) {
+          this.audioManager.vad.resetSilenceNotificationTimer();
           this.audioManager.vad.startListening();
+          
+          if (wasPlayingSilence) {
+            this.lastSilenceNotification = Date.now();
+            console.log(`🕐 Silence notification cooldown started (${this.silenceNotificationCooldown/1000}s)`);
+          }
+        } else if (this.maxSilencesReached) {
+          console.log('🛑 Not restarting VAD - max silences reached, awaiting termination');
         }
       }, 500);
       
     } catch (error) {
       console.error('❌ Audio playback failed:', error);
+      this.isPlayingSilenceResponse = false;
       this.conversationState = 'idle';
+      
+      // Even on error, check if we should terminate
+      if (this.pendingSilenceTermination && this.maxSilencesReached) {
+        console.log('🛑 Audio failed but terminating anyway due to 5 silences');
+        this.pendingSilenceTermination = false;
+        this.terminateSessionDueToSilence();
+        return;
+      }
+      
       setTimeout(() => {
-        if (this.conversationState !== 'complete') {
+        if (this.conversationState !== 'complete' && !this.maxSilencesReached) {
           this.audioManager.vad.startListening();
         }
       }, 500);
+    }
+  }
+
+  terminateSessionDueToSilence() {
+    console.log('🛑 Executing 5-silence termination...');
+    
+    // Mark session as complete
+    this.conversationState = 'complete';
+    this.sessionEnding = true;
+    
+    // Stop all audio systems
+    try {
+      this.audioManager.stopAllAudio();
+      this.audioManager.vad.stopListening();
+      if (this.audioManager.isRecording) {
+        this.audioManager.stopRecording();
+      }
+    } catch (e) {
+      console.warn('Audio cleanup error:', e);
+    }
+    
+    // Clear ping interval
+    if (this.pingInterval) {
+      clearInterval(this.pingInterval);
+      this.pingInterval = null;
+    }
+    
+    // Disconnect WebSocket
+    try {
+      this.wsManager.disconnect();
+    } catch (e) {
+      console.warn('WebSocket disconnect error:', e);
+    }
+    
+    // End verification session
+    if (this.currentSessionId) {
+      this.endVerificationSession(this.currentSessionId).catch(err => {
+        console.warn('Failed to end verification session:', err);
+      });
+    }
+    
+    // ✅ CRITICAL: Trigger the callback that redirects the user
+    if (this.onSessionEnded) {
+      console.log('📍 Triggering session ended callback - redirecting to dashboard');
+      this.onSessionEnded({
+        reason: '5_consecutive_silences',
+        silenceCount: 5,
+        message: 'Session ended due to extended silence'
+      });
+    } else {
+      // Fallback: Direct redirect if no callback set
+      console.log('📍 No callback set - performing direct redirect');
+      window.location.href = '/student/daily-standups';
+    }
+    
+    console.log('✅ 5-silence termination complete');
+  }
+
+  // ==================== FACE VERIFICATION ====================
+
+  async verifyFace(studentCode, imageBase64) {
+    try {
+      console.log('🔐 Verifying face (strict mode) for student:', studentCode);
+      
+      const response = await fetch(`${this.BASE_URL}/daily_standup/auth/verify-face-strict`, {
+        method: 'POST',
+        headers: { 
+          'Content-Type': 'application/json' 
+        },
+        body: JSON.stringify({
+          student_code: studentCode,
+          image_base64: imageBase64
+        })
+      });
+      
+      if (!response.ok) {
+        const error = await response.json();
+        throw new Error(error.detail || 'Face verification failed');
+      }
+      
+      const result = await response.json();
+      console.log('🔐 Face verification result:', result);
+      return result;
+      
+    } catch (error) {
+      console.error('❌ Face verification error:', error);
+      throw error;
+    }
+  }
+
+  // ==================== VOICE VERIFICATION ====================
+
+  async startVerificationSession(sessionId, studentCode) {
+    try {
+      console.log('🎬 Starting verification session:', sessionId);
+      this.studentCode = studentCode;
+      
+      const response = await fetch(
+        `${this.BASE_URL}/daily_standup/auth/start-session/${sessionId}?student_code=${studentCode}`,
+        { method: 'POST' }
+      );
+      
+      if (!response.ok) {
+        const error = await response.json();
+        throw new Error(error.detail || 'Failed to start verification session');
+      }
+      
+      const result = await response.json();
+      console.log('🎬 Verification session started:', result);
+      return result;
+      
+    } catch (error) {
+      console.error('❌ Failed to start verification session:', error);
+      throw error;
+    }
+  }
+
+  async verifyVoice(sessionId, studentCode, audioBlob) {
+    try {
+      console.log('🎤 Verifying voice for session:', sessionId);
+      
+      const formData = new FormData();
+      formData.append('student_code', studentCode);
+      formData.append('audio', audioBlob, 'voice_sample.webm');
+      
+      const response = await fetch(
+        `${this.BASE_URL}/daily_standup/auth/verify-voice/${sessionId}`,
+        {
+          method: 'POST',
+          body: formData
+        }
+      );
+      
+      if (!response.ok) {
+        const error = await response.json();
+        throw new Error(error.detail || 'Voice verification failed');
+      }
+      
+      const result = await response.json();
+      console.log('🎤 Voice verification result:', result);
+      return result;
+      
+    } catch (error) {
+      console.error('❌ Voice verification error:', error);
+      throw error;
+    }
+  }
+
+  async getSessionVerificationStatus(sessionId) {
+    try {
+      const response = await fetch(
+        `${this.BASE_URL}/daily_standup/auth/session-status/${sessionId}`
+      );
+      
+      if (!response.ok) {
+        const error = await response.json();
+        throw new Error(error.detail || 'Failed to get session status');
+      }
+      
+      return await response.json();
+      
+    } catch (error) {
+      console.error('❌ Failed to get session status:', error);
+      throw error;
+    }
+  }
+
+  async endVerificationSession(sessionId) {
+    try {
+      await fetch(
+        `${this.BASE_URL}/daily_standup/auth/end-session/${sessionId}`,
+        { method: 'DELETE' }
+      );
+      console.log('🏁 Verification session ended:', sessionId);
+    } catch (error) {
+      console.error('⚠️ Failed to end verification session:', error);
+    }
+  }
+
+  async checkBiometricRegistration(studentCode) {
+    try {
+      const response = await fetch(
+        `${this.BASE_URL}/daily_standup/auth/check-registration/${studentCode}`
+      );
+      
+      if (!response.ok) {
+        return { face_registered: false, voice_registered: false };
+      }
+      
+      return await response.json();
+      
+    } catch (error) {
+      console.error('❌ Failed to check registration:', error);
+      return { face_registered: false, voice_registered: false };
+    }
+  }
+
+  shouldVerifyVoice() {
+    const studentCode = this.studentCode || localStorage.getItem('student_code');
+    if (!studentCode || !this.currentSessionId) {
+      return false;
+    }
+    return true;
+  }
+
+  async performVoiceVerificationInternal(audioBlob) {
+    try {
+      const studentCode = this.studentCode || localStorage.getItem('student_code');
+      if (!studentCode || !this.currentSessionId) {
+        console.log('⏭️ Skipping voice verification - missing student code or session ID');
+        return { verified: true, shouldTerminate: false };
+      }
+      
+      const result = await this.verifyVoice(this.currentSessionId, studentCode, audioBlob);
+      this.lastVoiceVerificationTime = Date.now();
+      
+      if (!result.verified) {
+        console.log(`⚠️ Voice mismatch! Warning ${result.warning_count}/3`);
+        
+        if (this.onVoiceWarning) {
+          this.onVoiceWarning({
+            warningCount: result.warning_count,
+            maxWarnings: 3,
+            message: result.message,
+            shouldTerminate: result.should_terminate,
+            similarity: result.similarity
+          });
+        }
+        
+        if (result.should_terminate) {
+          console.log('🛑 Session terminated due to voice verification failure');
+          this.cleanup();
+          return { verified: false, shouldTerminate: true };
+        }
+        
+        return { verified: false, shouldTerminate: false };
+      } else {
+        console.log('✅ Voice verified successfully');
+        return { verified: true, shouldTerminate: false };
+      }
+      
+    } catch (error) {
+      console.error('❌ Voice verification error:', error);
+      return { verified: true, shouldTerminate: false };
     }
   }
 
@@ -1340,8 +1829,9 @@ class ProfessionalStandupAPIService {
     this.conversationState = 'idle';
     
     setTimeout(() => {
-      if (this.conversationState !== 'complete') {
+      if (this.conversationState !== 'complete' && !this.maxSilencesReached) {
         try {
+          this.audioManager.vad.resetSilenceNotificationTimer();
           this.audioManager.vad.startListening();
         } catch (restartError) {
           console.error('❌ Failed to restart audio after server error:', restartError);
@@ -1359,7 +1849,7 @@ class ProfessionalStandupAPIService {
     this.conversationState = 'idle';
     
     setTimeout(() => {
-      if (this.conversationState !== 'complete') {
+      if (this.conversationState !== 'complete' && !this.maxSilencesReached) {
         try {
           this.audioManager.vad.startListening();
         } catch (restartError) {
@@ -1391,7 +1881,10 @@ class ProfessionalStandupAPIService {
 
   handleConversationEnd(data) {
     this.conversationState = 'complete';
-    console.log('✅ Enhanced standup with silence detection completed');
+    console.log('✅ Standup completed with evaluation');
+    console.log(`📊 Total silence responses: ${this.silenceResponseCount}`);
+    
+    this.detailedEvaluation = data.detailed_evaluation || null;
     
     this.audioManager.stopListening();
     
@@ -1400,12 +1893,69 @@ class ProfessionalStandupAPIService {
       this.pingInterval = null;
     }
     
-    return {
+    const result = {
       evaluation: data.evaluation,
       score: data.score,
       summary: data.text,
-      silenceResponseCount: this.silenceResponseCount
+      silenceResponseCount: this.silenceResponseCount,
+      pdfUrl: data.pdf_url,
+      sessionStats: data.session_stats || {},
+      detailedEvaluation: data.detailed_evaluation || null,
+      hasDetailedEvaluation: !!data.detailed_evaluation
     };
+    
+    console.log('📋 Evaluation result:', result);
+    
+    if (this.evaluationCallbacks.onEvaluationComplete) {
+      this.evaluationCallbacks.onEvaluationComplete(result);
+    }
+    
+    return result;
+  }
+
+  onEvaluationComplete(callback) {
+    this.evaluationCallbacks.onEvaluationComplete = callback;
+  }
+
+  setVoiceWarningCallback(callback) {
+    this.onVoiceWarning = callback;
+  }
+
+  setSessionEndedCallback(callback) {
+    this.onSessionEnded = callback;
+  }
+
+  getDetailedEvaluation() {
+    return this.detailedEvaluation;
+  }
+
+  async fetchEvaluation(sessionId) {
+    try {
+      const response = await fetch(`https://192.168.48.201:8030/daily_standup/api/evaluation/${sessionId}`);
+      if (!response.ok) {
+        throw new Error(`Failed to fetch evaluation: ${response.status}`);
+      }
+      const evaluation = await response.json();
+      this.detailedEvaluation = evaluation;
+      return evaluation;
+    } catch (error) {
+      console.error('❌ Failed to fetch evaluation:', error);
+      throw error;
+    }
+  }
+
+  downloadPdfReport(sessionId) {
+    const pdfUrl = `https://192.168.48.201:8030/daily_standup/download_results/${sessionId}`;
+    
+    const link = document.createElement('a');
+    link.href = pdfUrl;
+    link.download = `standup_evaluation_${sessionId}.pdf`;
+    link.target = '_blank';
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+    
+    console.log('📥 PDF download triggered for session:', sessionId);
   }
 
   getAudioQuality() {
@@ -1421,11 +1971,14 @@ class ProfessionalStandupAPIService {
     return {
       silenceResponseCount: this.silenceResponseCount,
       maxSilenceResponses: this.maxSilenceResponses,
+      maxSilencesReached: this.maxSilencesReached,
+      awaitingSessionEnd: this.awaitingSessionEnd,
       currentUserStatus: this.audioManager.getCurrentUserStatus(),
       vadStatus: this.audioManager.getVADStatus(),
       greetingComplete: this.greetingComplete,
       userHasSpoken: this.userHasSpoken,
-      lastSilenceNotification: this.lastSilenceNotification
+      lastSilenceNotification: this.lastSilenceNotification,
+      timeSinceLastNotification: Date.now() - this.lastSilenceNotification
     };
   }
 
@@ -1438,13 +1991,32 @@ class ProfessionalStandupAPIService {
       this.pingInterval = null;
     }
     
+    if (this.currentSessionId) {
+      this.endVerificationSession(this.currentSessionId).catch(err => {
+        console.error('Failed to end verification session:', err);
+      });
+    }
+    
     this.conversationState = 'idle';
+    this.sessionEnding = false;
     this.silenceResponseCount = 0;
+    this.maxSilencesReached = false;
+    this.pendingSilenceTermination = false;    // ✅ ADD
+    this.awaitingSessionEnd = false;
+    this.isFinalSilenceResponse = false;
     this.greetingComplete = false;
     this.userHasSpoken = false;
     this.lastSilenceNotification = 0;
     this.lastUserSpeechTime = 0;
-    console.log('🧹 Enhanced audio with silence detection cleanup completed');
+    this.detailedEvaluation = null;
+    this.evaluationCallbacks = {};
+    this.onSessionEnded = null;
+    this.isPlayingSilenceResponse = false;
+    
+    this.lastVoiceVerificationTime = 0;
+    this.studentCode = null;
+    
+    console.log('🧹 Cleanup completed');
   }
 
   disconnect() {
